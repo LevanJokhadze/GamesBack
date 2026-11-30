@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   applyAction,
+  autoLastCard,
   botAction,
   cardFromId,
   dealPoints,
@@ -95,6 +96,22 @@ function withHands(s: GameState, hands: string[][]): GameState {
   t.hands = hands.map((h) => h.map(c));
   return t;
 }
+
+describe("last card", () => {
+  const base = newGame({}, 1);
+  it("plays itself only when it is the last card and not a joker", () => {
+    const s = withHands(base, [["10H"], ["J1"], ["14D", "8S"], ["9S"]]);
+    s.phase = "playing"; s.trump = "D";
+    s.turn = 0;
+    expect(autoLastCard(s)?.id).toBe("10H");
+    s.turn = 1;
+    expect(autoLastCard(s)).toBeNull(); // joker: high or low is the player's choice
+    s.turn = 2;
+    expect(autoLastCard(s)).toBeNull(); // two cards: a real choice
+    s.phase = "bidding"; s.turn = 3;
+    expect(autoLastCard(s)).toBeNull();
+  });
+});
 
 describe("legal cards", () => {
   const base = newGame({}, 1);

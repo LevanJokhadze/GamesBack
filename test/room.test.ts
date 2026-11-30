@@ -114,7 +114,9 @@ describe("players who stop responding", () => {
         for (let i = 0; i < 50; i++) {
           const v = view();
           const s = v.seats[v.game.turn];
-          if (s && !s.bot && !s.afkKickAt) return v.game.turn as number;
+          // A last card plays itself, so it is not a turn anyone can miss.
+          const lastCard = v.game.phase === "playing" && v.game.handCounts[v.game.turn] === 1;
+          if (s && !s.bot && !s.afkKickAt && !lastCard) return v.game.turn as number;
           vi.setSystemTime(Date.now() + 2_000);
           await room.onTimer();
         }
@@ -255,6 +257,59 @@ describe("soundpad", () => {
       await room.onMessage(a2.c, JSON.stringify({ t: "sfx", id: "hahaha" }));
       expect(sfx(b)).toHaveLength(3);
       expect(a2.sent.at(-1)).toMatchObject({ t: "sfxWait" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("last card", () => {
+  it("plays a player's last card by itself, with no warning, but leaves a last joker to the player", async () => {
+    // The joker case is random here (about 1 game in 18); the engine test covers it directly.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      // Run many 1-card deals (the first deal of the game) until both cases have happened.
+      let plain = 0;
+      let joker = 0;
+      for (let game = 0; game < 30 && plain < 5; game++) {
+        const { room, join } = setup();
+        await room.init(`LAST${game}`);
+        const a = await join("a");
+        await room.onMessage(a.c, JSON.stringify({ t: "start" }));
+        for (let step = 0; step < 30; step++) {
+          const v = a.last();
+          if (v.game.handSize !== 1 || v.game.phase !== "playing" && v.game.phase !== "bidding") break;
+          if (v.game.phase === "playing" && v.game.turn === v.you) {
+            const card = v.game.hand[0];
+            vi.setSystemTime(Date.now() + 2_500);
+            await room.onTimer();
+            const after = a.last();
+            if (card.joker) {
+              // Still the player's move: high or low is their choice.
+              expect(after.game.turn).toBe(v.you);
+              expect(after.game.hand).toHaveLength(1);
+              expect(after.turnStage).not.toBe("warn");
+              joker++;
+            } else {
+              // Played (the trick, and so the 1-card deal, may already be over).
+              const plays = [...after.game.trick, ...(after.game.lastTrick?.plays ?? [])];
+              expect(plays.some((p: any) => p.seat === v.you && p.card.id === card.id)).toBe(true);
+              expect(after.turnStage).not.toBe("warn");
+              plain++;
+            }
+            break;
+          }
+          if (v.game.turn === v.you) {
+            // Our bid: say 0 (or 1 if 0 is not allowed).
+            const bid = v.game.legalBids?.[0] ?? 0;
+            await room.onMessage(a.c, JSON.stringify({ t: "bid", bid }));
+            continue;
+          }
+          vi.setSystemTime(Date.now() + 2_500);
+          await room.onTimer();
+        }
+      }
+      expect(plain).toBe(5);
     } finally {
       vi.useRealTimers();
     }

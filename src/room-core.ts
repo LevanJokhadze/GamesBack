@@ -12,6 +12,7 @@ import {
   SEATS,
   Suit,
   applyAction,
+  autoLastCard,
   botAction,
   forbiddenBid,
   legalBids,
@@ -816,6 +817,7 @@ export class RoomCore {
       ? g.trick === null && g.lastTrick !== null && !g.raise
       : g.phase === "playing" && g.trick.length === 0 && g.lastTrick !== null;
     const extra = justFinishedTrick ? AFTER_TRICK_DELAY : 0;
+    if (!isBuraGame(g) && autoLastCard(g)) return Date.now() + BOT_DELAY + extra;
     if (!seat || seat.playerId === null || seat.afkKickAt) return Date.now() + BOT_DELAY + extra;
     return Date.now() + TURN_MS + extra;
   }
@@ -963,6 +965,19 @@ export class RoomCore {
       }
       const seat = g.turn;
       const s = d.seats[seat];
+      const last = isBuraGame(g) ? null : autoLastCard(g);
+      if (last) {
+        // Only one card left and it is not a joker: it plays itself, with no warning or penalty.
+        try {
+          d.game = applyAction(g as GameState, seat, { t: "play", cardId: last.id });
+        } catch (e) {
+          console.error("last card failed", e);
+        }
+        if (d.game.phase === "gameOver") await this.finishGame();
+        d.deadline = null;
+        await this.afterChange();
+        return;
+      }
       if (s && s.playerId !== null && !s.afkKickAt) {
         if (d.turnStage !== "warn") {
           // First miss: one more minute, and everyone is told.
