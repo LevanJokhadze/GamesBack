@@ -188,6 +188,7 @@ type ClientMsg =
   | { t: "voice"; on: boolean }
   | { t: "talk"; on: boolean }
   | { t: "pcm"; d: string }
+  | { t: "sfx"; id: string }
   | { t: "back" }
   | { t: "rematch" }
   | { t: "ping" };
@@ -207,6 +208,10 @@ export const AFK_PENALTY = 5;
 export const KICK_PENALTY = 25;
 const IDLE_CLEANUP_MS = 12 * 60 * 60 * 1000;
 const KHISHTI_OPTIONS = [-200, -500, -900];
+/** Soundpad clips everyone in the room hears; the files live in the frontend (public/sounds). */
+export const SOUNDPAD = ["daqiravebulia", "Oee", "hahaha"] as const;
+/** One soundpad clip per person every 3 seconds. */
+export const SFX_COOLDOWN_MS = 3000;
 
 function cleanName(name: unknown): string {
   const n = String(name ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 18);
@@ -241,6 +246,8 @@ interface Person {
 export class RoomCore {
   /** Who is connected (players and spectators); in memory only. */
   private people = new Map<string, Person>();
+  /** When each player last played a soundpad clip (kept across reconnects). */
+  private sfxAt = new Map<string, number>();
 
   constructor(private host: RoomHost, public data: RoomData | null) {}
 
@@ -311,6 +318,7 @@ export class RoomCore {
       if (msg.t === "rtc") return this.relayRtc(playerId, msg, raw.length);
       if (msg.t === "talk") return this.relayTalk(playerId, Boolean(msg.on));
       if (msg.t === "pcm") return this.relayPcm(playerId, msg.d);
+      if (msg.t === "sfx") return this.playSfx(ws, playerId, msg.id);
       if (msg.t === "voice") {
         const p = this.people.get(playerId);
         if (p) p.voice = Boolean(msg.on);
@@ -382,6 +390,34 @@ export class RoomCore {
         } catch {
           /* closed */
         }
+      }
+    }
+  }
+
+  /**
+   * Soundpad: plays a clip for everyone in the room (players and watchers, the sender too).
+   * One clip per person every SFX_COOLDOWN_MS; a press during the cooldown gets "sfxWait" back.
+   */
+  private playSfx(ws: Conn, playerId: string, id: unknown): void {
+    if (typeof id !== "string" || !(SOUNDPAD as readonly string[]).includes(id)) return;
+    const now = Date.now();
+    const wait = (this.sfxAt.get(playerId) ?? 0) + SFX_COOLDOWN_MS - now;
+    if (wait > 0) {
+      try {
+        ws.send(JSON.stringify({ t: "sfxWait", ms: wait }));
+      } catch {
+        /* closed */
+      }
+      return;
+    }
+    this.sfxAt.set(playerId, now);
+    const out = JSON.stringify({ t: "sfx", id, from: peerOf(playerId), name: this.people.get(playerId)?.name ?? "", at: now });
+    for (const c of this.host.connections()) {
+      if (!c.getPlayerId()) continue;
+      try {
+        c.send(out);
+      } catch {
+        /* closed */
       }
     }
   }
