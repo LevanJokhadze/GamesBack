@@ -101,6 +101,21 @@ Chosen with the project owner: a cash table with play chips, never rated.
 - An empty seat is filled by a bot at the start. Players move one checker at a time and can undo until they press done.
 - Messages: `{ t: "bg", action: { t: "roll" | "double" | "take" | "drop" | "undo" | "done" } | { t: "move", from: index | "bar", die } }`. Board indexes are from seat 0's side: index 0 is seat 0's 1-point; seat 0 moves down, seat 1 up.
 
+## Mafia (6-12 players, voice)
+
+Code in `src/mafia/`. The server runs every phase on a clock and tells clients who may talk.
+
+- Roles: the Don + 1 mafia (6-8 players), + 2 mafia (9-11), + 3 mafia (12); one detective, one doctor, the rest civilians.
+- Night 1: cards only (the mafia see each other). Day 1: one minute each, in seat order. Every later day the next player opens the table.
+- Night: mafia pick a victim (partners see each other's pick live; the Don's pick wins; nobody picks = no kill), then the detective (sees "mafia" / "not mafia"; the Don counts as mafia), the doctor (never the same player twice, self included) and the Don (looks for the detective). A dead or bot role's turn still takes a few random seconds so nobody can tell.
+- Day 2+: dawn news, the victim's 30 s last words, from day 3 a minute of open talk, then one minute each; after their speech each player may name one candidate (or none).
+- One candidate: everyone is asked once more (15 s); if nobody adds one, the candidate is out. Several: one minute of defence each in the order named, then a 20 s vote (no vote = abstain). A tie: 30 s more each and a second vote; a second tie means nobody leaves. The player voted out gets 30 s of last words.
+- Talking: only the speaker (or everyone in the open talk) is relayed. Talking out of turn = a foul and 15 s of open mic; the 4th foul removes the player at once (no last words). No fouls at night. Dead players only watch. Text chat is closed during the game.
+- The town wins when every mafia member is out; the mafia win when they are as many as the rest. Roles are shown to everyone at the end. Not rated.
+- Bots fill empty seats (they skip speeches, name and vote at random, and act at night).
+- Messages: `{ t: "mafia", action: { t: "finish" } | { t: "nominate", seat | null } | { t: "vote", seat } | { t: "pick", seat } | { t: "lock" } | { t: "check", seat } | { t: "heal", seat } | { t: "foul" } }`; lobby `config.seats` = 6-12.
+- Voice: audio through the server (`pcm`) and talk lights are dropped for anyone who may not talk. Direct WebRTC audio is muted by the client.
+
 ## Rating (Elo)
 
 Exactly the chess (FIDE) formula: expected score `E = 1 / (1 + 10^((Rb − Ra)/400))`, change

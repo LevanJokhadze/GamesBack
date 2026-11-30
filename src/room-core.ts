@@ -48,14 +48,26 @@ import {
   bgView,
   newBackgammon,
 } from "./backgammon";
+import {
+  MAFIA_DEFAULT_SEATS,
+  MAFIA_MAX_SEATS,
+  MAFIA_MIN_SEATS,
+  MafiaAction,
+  MafiaState,
+  applyMafia,
+  mafiaCanTalk,
+  mafiaTick,
+  mafiaView,
+  newMafia,
+} from "./mafia";
 
 /** Which card game a room plays. */
-export type GameKind = "joker" | "bura" | "poker" | "backgammon";
+export type GameKind = "joker" | "bura" | "poker" | "backgammon" | "mafia";
 
 /** Room settings: the Joker options plus which game is played. */
 export interface RoomConfig extends GameConfig {
   game: GameKind;
-  /** Poker: table size (2-9). */
+  /** Poker: table size (2-9). Mafia: number of players (6-12). */
   seats?: number;
   /** Poker: big blind (the small blind is half, the buy-in 100 big blinds). */
   bb?: number;
@@ -63,7 +75,7 @@ export interface RoomConfig extends GameConfig {
   matchTo?: number;
 }
 
-type AnyGame = GameState | BuraState | PokerState | BgState;
+type AnyGame = GameState | BuraState | PokerState | BgState | MafiaState;
 
 function isBuraGame(g: AnyGame | null | undefined): g is BuraState {
   return (g as BuraState | null)?.kind === "bura";
@@ -72,18 +84,23 @@ function isPokerGame(g: AnyGame | null | undefined): g is PokerState {
   return (g as PokerState | null)?.kind === "poker";
 }
 
+function isMafiaGame(g: AnyGame | null | undefined): g is MafiaState {
+  return (g as MafiaState | null)?.kind === "mafia";
+}
+
 function isBgGame(g: AnyGame | null | undefined): g is BgState {
   return (g as BgState | null)?.kind === "backgammon";
 }
 
 export function parseGame(v: unknown): GameKind | null {
-  return v === "bura" || v === "joker" || v === "poker" || v === "backgammon" ? v : null;
+  return v === "bura" || v === "joker" || v === "poker" || v === "backgammon" || v === "mafia" ? v : null;
 }
 
 /** Seats at the table for each game. */
 function seatCount(game: GameKind, config?: { seats?: number }): number {
   if (game === "poker") return config?.seats ?? POKER_DEFAULT_SEATS;
   if (game === "backgammon") return 2;
+  if (game === "mafia") return config?.seats ?? MAFIA_DEFAULT_SEATS;
   return SEATS;
 }
 
@@ -207,6 +224,7 @@ type ClientMsg =
   | { t: "bura"; action: BuraAction }
   | { t: "poker"; action: PokerAction }
   | { t: "bg"; action: BgAction }
+  | { t: "mafia"; action: MafiaAction }
   | { t: "stand" }
   | { t: "end" }
   | { t: "chat"; text: string }
@@ -214,6 +232,7 @@ type ClientMsg =
   | { t: "voice"; on: boolean }
   | { t: "talk"; on: boolean }
   | { t: "pcm"; d: string }
+  | { t: "sfx"; id: string }
   | { t: "back" }
   | { t: "rematch" }
   | { t: "ping" };
@@ -233,6 +252,10 @@ export const AFK_PENALTY = 5;
 export const KICK_PENALTY = 25;
 const IDLE_CLEANUP_MS = 12 * 60 * 60 * 1000;
 const KHISHTI_OPTIONS = [-200, -500, -900];
+/** Soundpad clips everyone in the room hears; the files live in the frontend (public/sounds). */
+export const SOUNDPAD = ["daqiravebulia", "Oee", "hahaha"] as const;
+/** One soundpad clip per person every 3 seconds. */
+export const SFX_COOLDOWN_MS = 3000;
 
 function cleanName(name: unknown): string {
   const n = String(name ?? "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 18);
@@ -267,6 +290,8 @@ interface Person {
 export class RoomCore {
   /** Who is connected (players and spectators); in memory only. */
   private people = new Map<string, Person>();
+  /** When each player last played a soundpad clip (kept across reconnects). */
+  private sfxAt = new Map<string, number>();
 
   constructor(private host: RoomHost, public data: RoomData | null) {}
 
@@ -288,9 +313,10 @@ export class RoomCore {
       config: {
         ...DEFAULT_CONFIG,
         game,
-        pairs: game === "bura" ? true : game === "poker" || game === "backgammon" ? false : DEFAULT_CONFIG.pairs,
+        pairs: game === "bura" ? true : game === "poker" || game === "backgammon" || game === "mafia" ? false : DEFAULT_CONFIG.pairs,
         ...(game === "poker" ? { seats: POKER_DEFAULT_SEATS, bb: DEFAULT_BIG_BLIND } : {}),
         ...(game === "backgammon" ? { matchTo: DEFAULT_MATCH_LENGTH } : {}),
+        ...(game === "mafia" ? { seats: MAFIA_DEFAULT_SEATS } : {}),
       },
       game: null,
       deadline: null,
@@ -338,6 +364,7 @@ export class RoomCore {
       if (msg.t === "rtc") return this.relayRtc(playerId, msg, raw.length);
       if (msg.t === "talk") return this.relayTalk(playerId, Boolean(msg.on));
       if (msg.t === "pcm") return this.relayPcm(playerId, msg.d);
+      if (msg.t === "sfx") return this.playSfx(ws, playerId, msg.id);
       if (msg.t === "voice") {
         const p = this.people.get(playerId);
         if (p) p.voice = Boolean(msg.on);
@@ -378,6 +405,7 @@ export class RoomCore {
 
   /** Tells everyone else who is talking right now (push-to-talk). */
   private relayTalk(playerId: string, on: boolean): void {
+    if (on && !this.mayTalk(playerId)) return;
     const out = JSON.stringify({ t: "talk", peer: peerOf(playerId), on });
     for (const ws of this.host.connections()) {
       const id = ws.getPlayerId();
@@ -399,7 +427,7 @@ export class RoomCore {
   private relayPcm(playerId: string, d: unknown): void {
     if (typeof d !== "string" || d.length > 3500) return;
     const me = this.people.get(playerId);
-    if (!me?.voice) return;
+    if (!me?.voice || !this.mayTalk(playerId)) return;
     const out = JSON.stringify({ t: "pcm", from: peerOf(playerId), d });
     for (const ws of this.host.connections()) {
       const id = ws.getPlayerId();
@@ -409,6 +437,42 @@ export class RoomCore {
         } catch {
           /* closed */
         }
+      }
+    }
+  }
+
+  /** Mafia: only the player whose turn it is may talk (see mafiaCanTalk); other games: anyone. */
+  private mayTalk(playerId: string): boolean {
+    const d = this.data;
+    if (!d || d.status !== "playing" || !isMafiaGame(d.game)) return true;
+    const seat = this.seatOf(playerId);
+    return seat !== null && mafiaCanTalk(d.game, seat);
+  }
+
+  /**
+   * Soundpad: plays a clip for everyone in the room (players and watchers, the sender too).
+   * One clip per person every SFX_COOLDOWN_MS; a press during the cooldown gets "sfxWait" back.
+   */
+  private playSfx(ws: Conn, playerId: string, id: unknown): void {
+    if (typeof id !== "string" || !(SOUNDPAD as readonly string[]).includes(id)) return;
+    const now = Date.now();
+    const wait = (this.sfxAt.get(playerId) ?? 0) + SFX_COOLDOWN_MS - now;
+    if (wait > 0) {
+      try {
+        ws.send(JSON.stringify({ t: "sfxWait", ms: wait }));
+      } catch {
+        /* closed */
+      }
+      return;
+    }
+    this.sfxAt.set(playerId, now);
+    const out = JSON.stringify({ t: "sfx", id, from: peerOf(playerId), name: this.people.get(playerId)?.name ?? "", at: now });
+    for (const c of this.host.connections()) {
+      if (!c.getPlayerId()) continue;
+      try {
+        c.send(out);
+      } catch {
+        /* closed */
       }
     }
   }
@@ -484,8 +548,8 @@ export class RoomCore {
     for (const s of d.seats) if (s) s.afkKickAt = null;
     d.ratingChanges = null;
     d.matchId = null;
-    // Poker is played for play chips and is never rated.
-    if (!this.host.rateGame || !d.game || isPokerGame(d.game)) return;
+    // Poker is played for play chips and Mafia for fun: neither is rated.
+    if (!this.host.rateGame || !d.game || isPokerGame(d.game) || isMafiaGame(d.game)) return;
     const g = d.game;
     // Bura: every player gets their team's match points; the rounds are the summary.
     // Backgammon: the match score; the games of the match are the summary.
@@ -588,8 +652,8 @@ export class RoomCore {
         const kh = Number(msg.config.khishti);
         const khishti = KHISHTI_OPTIONS.includes(kh) ? kh : d.config.khishti;
         const game: GameKind = parseGame(msg.config.game) ?? d.config.game ?? "joker";
-        // Bura is always played in pairs; poker and backgammon never.
-        const pairs = game === "bura" ? true : game === "poker" || game === "backgammon" ? false : typeof msg.config.pairs === "boolean" ? msg.config.pairs : d.config.pairs;
+        // Bura is always played in pairs; poker, backgammon and mafia never.
+        const pairs = game === "bura" ? true : game === "poker" || game === "backgammon" || game === "mafia" ? false : typeof msg.config.pairs === "boolean" ? msg.config.pairs : d.config.pairs;
         if (game === "poker") {
           const want = Number(msg.config.seats ?? d.config.seats ?? POKER_DEFAULT_SEATS);
           const seats = want >= POKER_MIN_SEATS && want <= POKER_MAX_SEATS ? Math.floor(want) : d.config.seats ?? POKER_DEFAULT_SEATS;
@@ -602,6 +666,11 @@ export class RoomCore {
           const matchTo = MATCH_LENGTHS.includes(want) ? want : d.config.matchTo ?? DEFAULT_MATCH_LENGTH;
           this.resizeSeats(2);
           d.config = { mode, khishti, pairs, game, matchTo };
+        } else if (game === "mafia") {
+          const want = Number(msg.config.seats ?? (d.config.game === "mafia" ? d.config.seats : MAFIA_DEFAULT_SEATS) ?? MAFIA_DEFAULT_SEATS);
+          const seats = want >= MAFIA_MIN_SEATS && want <= MAFIA_MAX_SEATS ? Math.floor(want) : d.config.seats ?? MAFIA_DEFAULT_SEATS;
+          this.resizeSeats(seats);
+          d.config = { mode, khishti, pairs, game, seats };
         } else {
           this.resizeSeats(SEATS);
           d.config = { mode, khishti, pairs, game };
@@ -674,6 +743,8 @@ export class RoomCore {
               ? newPoker({ seats: d.seats.length, bb: d.config.bb, seated: d.seats.map(Boolean) }, seed)
               : d.config.game === "backgammon"
                 ? newBackgammon({ matchTo: d.config.matchTo }, seed)
+              : d.config.game === "mafia"
+                ? newMafia({ seats: d.seats.length, bots: d.seats.map((s) => !s || s.playerId === null) }, seed)
                 : newGame(d.config, seed);
         d.status = "playing";
         d.standing = [];
@@ -695,6 +766,8 @@ export class RoomCore {
       case "chat": {
         const text = String(msg.text ?? "").replace(/[\u0000-\u001f]/g, " ").trim().slice(0, 200);
         if (!text) return;
+        // Mafia is a talking game with turns: no typing past the rules while it is on.
+        if (d.status === "playing" && isMafiaGame(d.game)) throw new RuleError("Chat is closed during Mafia");
         const person = this.people.get(playerId);
         if (person) {
           if (Date.now() - person.lastChat < 400) throw new RuleError("Slow down");
@@ -714,7 +787,7 @@ export class RoomCore {
       case "play": {
         if (d.status !== "playing" || !d.game) throw new RuleError("No game in progress");
         if (seat === null) throw new RuleError("You are watching this game");
-        if (isBuraGame(d.game) || isPokerGame(d.game) || isBgGame(d.game)) throw new RuleError("Unknown message");
+        if (isBuraGame(d.game) || isPokerGame(d.game) || isBgGame(d.game) || isMafiaGame(d.game)) throw new RuleError("Unknown message");
         this.comeBack(seat);
         const action: BotAction =
           msg.t === "trump"
@@ -752,6 +825,14 @@ export class RoomCore {
         if (d.game.phase === "matchOver") await this.finishGame();
         break;
       }
+      case "mafia": {
+        if (d.status !== "playing" || !isMafiaGame(d.game)) throw new RuleError("No game in progress");
+        if (seat === null) throw new RuleError("You are watching this game");
+        if (!msg.action || typeof msg.action !== "object") throw new RuleError("Bad move");
+        d.game = applyMafia(d.game, seat, msg.action, Date.now());
+        if (d.game.phase === "gameOver") await this.finishGame();
+        break;
+      }
       default:
         throw new RuleError("Unknown message");
     }
@@ -764,6 +845,7 @@ export class RoomCore {
     const d = this.data!;
     const g = d.game;
     if (d.status !== "playing" || !g || g.phase === "gameOver") return null;
+    if (isMafiaGame(g)) return g.endsAt;
     if (isPokerGame(g)) {
       const auto = pokerAutoDelay(g);
       if (auto !== null) return Date.now() + (envDelay >= 0 ? envDelay : auto);
@@ -866,6 +948,7 @@ export class RoomCore {
     const g = this.data!.game;
     if (!g) return "";
     if (isBuraGame(g)) return `${g.round}:${g.step}:${g.phase}:${g.turn}`;
+    if (isMafiaGame(g)) return `${g.day}:${g.phase}:${g.speaker}:${g.endsAt}`;
     if (isPokerGame(g)) return `${g.handNo}:${g.phase}:${g.street}:${g.turn}:${g.step}`;
     if (isBgGame(g)) return `${g.gameNo}:${g.phase}:${g.turn}:${g.step}`;
     return `${g.dealsPlayed}:${g.phase}:${g.turn}:${g.trick.length}:${g.hands[g.turn]?.length ?? 0}`;
@@ -916,6 +999,17 @@ export class RoomCore {
       }
       if (isBgGame(g)) {
         await this.bgTimer(g, now);
+        return;
+      }
+      if (isMafiaGame(g)) {
+        try {
+          d.game = mafiaTick(g, Math.max(now, g.endsAt));
+        } catch (e) {
+          console.error("mafia tick failed", e);
+        }
+        if (d.game.phase === "gameOver") await this.finishGame();
+        d.deadline = null;
+        await this.afterChange();
         return;
       }
       if (isBuraGame(g) && buraActor(g) === null) {
@@ -1106,7 +1200,9 @@ export class RoomCore {
           : null,
       ),
       ledger: d.ledger ?? [],
-      game: isBuraGame(g)
+      game: isMafiaGame(g)
+        ? mafiaView(g, you)
+        : isBuraGame(g)
         ? buraView(g, you)
         : isPokerGame(g)
         ? pokerView(g, you)

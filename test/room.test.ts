@@ -217,3 +217,46 @@ describe("bura rooms", () => {
     }
   });
 });
+
+describe("soundpad", () => {
+  it("plays a clip for everyone in the room and holds each person to one clip per 3 seconds", async () => {
+    vi.useFakeTimers();
+    try {
+      const { room, join } = setup();
+      await room.init("SOUND");
+      const a = await join("a");
+      const b = await join("b");
+      const w = await join("w"); // a watcher hears it too
+      const sfx = (x: { sent: any[] }) => x.sent.filter((m) => m.t === "sfx");
+
+      await room.onMessage(a.c, JSON.stringify({ t: "sfx", id: "hahaha" }));
+      for (const x of [a, b, w]) expect(sfx(x)).toEqual([expect.objectContaining({ id: "hahaha", from: peerOf("u_a"), name: "nick_a" })]);
+
+      // Again within 3 s: nobody hears it, the sender is told how long to wait.
+      vi.advanceTimersByTime(1000);
+      await room.onMessage(a.c, JSON.stringify({ t: "sfx", id: "Oee" }));
+      expect(sfx(b)).toHaveLength(1);
+      expect(a.sent.at(-1)).toEqual({ t: "sfxWait", ms: 2000 });
+
+      // Someone else's cooldown is their own.
+      await room.onMessage(b.c, JSON.stringify({ t: "sfx", id: "daqiravebulia" }));
+      expect(sfx(a).at(-1)).toMatchObject({ id: "daqiravebulia", name: "nick_b" });
+
+      // Unknown clips are ignored and don't start a cooldown.
+      vi.advanceTimersByTime(2000);
+      await room.onMessage(a.c, JSON.stringify({ t: "sfx", id: "../x.mp3" }));
+      expect(sfx(b)).toHaveLength(2);
+      await room.onMessage(a.c, JSON.stringify({ t: "sfx", id: "Oee" }));
+      expect(sfx(w).at(-1)).toMatchObject({ id: "Oee", name: "nick_a" });
+
+      // Reconnecting doesn't reset the cooldown.
+      await room.onClose(a.c);
+      const a2 = await join("a");
+      await room.onMessage(a2.c, JSON.stringify({ t: "sfx", id: "hahaha" }));
+      expect(sfx(b)).toHaveLength(3);
+      expect(a2.sent.at(-1)).toMatchObject({ t: "sfxWait" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
