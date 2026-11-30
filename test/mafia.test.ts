@@ -92,14 +92,14 @@ describe("mafia flow", () => {
     expect(s.target).toBe(5);
     // Detective finds the Don.
     s = act(s, 2, { t: "check", seat: 0 });
-    expect(mafiaView(s, 2).checks).toEqual([{ night: 1, seat: 0, hit: true }]);
+    expect(mafiaView(s, 2).checks).toEqual([{ night: 2, seat: 0, hit: true }]);
     expect(mafiaView(s, 4).checks).toEqual([]);
     s = tick(s);
     s = act(s, 3, { t: "heal", seat: 5 });
     s = tick(s);
     // The Don looks for the detective.
     s = act(s, 0, { t: "check", seat: 2 });
-    expect(mafiaView(s, 0).checks).toEqual([{ night: 1, seat: 2, hit: true }]);
+    expect(mafiaView(s, 0).checks).toEqual([{ night: 2, seat: 2, hit: true }]);
     s = tick(s);
     expect(s.phase).toBe("dawn");
     expect(s.alive.every(Boolean)).toBe(true);

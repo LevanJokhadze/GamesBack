@@ -660,8 +660,8 @@ export function applyMafia(prev: MafiaState, seat: number, a: MafiaAction, now =
 
 function check(s: MafiaState, target: number, as: "detective" | "don"): void {
   s.nightPick = target;
-  if (as === "detective") s.detectiveChecks.push({ night: s.day, seat: target, hit: isMafiaRole(s.roles[target]) });
-  else s.donChecks.push({ night: s.day, seat: target, hit: s.roles[target] === "detective" });
+  if (as === "detective") s.detectiveChecks.push({ night: s.day + 1, seat: target, hit: isMafiaRole(s.roles[target]) });
+  else s.donChecks.push({ night: s.day + 1, seat: target, hit: s.roles[target] === "detective" });
 }
 
 function heal(s: MafiaState, target: number): void {
