@@ -69,8 +69,12 @@ export function buraBot(s: BuraState, seat: number): BuraAction {
   const trump = s.trump;
   if (canDeclareBura(s, seat)) return { t: "bura" };
   const need = buraNeed(s);
-  if (need === "approve") return { t: "approve", yes: s.raise!.stage === "partner" ? true : trumpCount(hand, trump) >= 2 };
+  if (need === "approve") return { t: "approve", yes: true };
   if (need === "respond") {
+    // Deciding with a partner: go along with what they picked.
+    const r = s.raise!;
+    if (r.stage === "answerPartner" && r.answer) return { t: "respond", answer: r.answer };
+    if (r.stage === "answerBack" && r.counter) return { t: "respond", answer: r.counter };
     const strong = trumpCount(hand, trump) + hand.filter((c) => c.rank === 14).length;
     if (strong >= 4 && s.raise!.to < 6 && !s.crawford) return { t: "respond", answer: "raise" };
     if (strong === 0 && s.raise!.to >= 4) return { t: "respond", answer: "fold" };

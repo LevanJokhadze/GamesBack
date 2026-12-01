@@ -80,7 +80,7 @@ describe("bura game", () => {
     s = applyBura(s, 1, { t: "answer", cards: ["9C"] }); // beats 7
     s = applyBura(s, 2, { t: "answer", cards: ["8C"] }); // beats 7 but not 9: face down
     expect(s.trick!.best).toBe(1);
-    expect(buraView(s, 0).trick!.plays[2].cards).toEqual([null]);
+    expect(buraView(s, 0).trick!.plays[2].cards[0]).toMatchObject({ id: "8C" }); // shown to everyone
     expect(buraView(s, 2).trick!.plays[2].cards[0]).toMatchObject({ id: "8C" });
     s = applyBura(s, 3, { t: "answer", cards: ["14C"] }); // ace beats 9
     expect(s.lastTrick!.winner).toBe(3);
@@ -122,7 +122,7 @@ describe("bura game", () => {
     expect(s.lastTrick!.winner).toBe(1);
   });
 
-  it("raises need both partners; answering partners who disagree accept", () => {
+  it("raises need both partners; old clients: answering partner who disagrees accepts", () => {
     let s = newBura(5);
     const leader = s.turn;
     s = applyBura(s, leader, { t: "raise" });
@@ -149,6 +149,68 @@ describe("bura game", () => {
     f = applyBura(f, f.turn, { t: "approve", yes: true });
     expect(f.phase).toBe("roundOver");
     expect(f.match[l2 % 2]).toBe(1); // value before the raise
+  });
+
+  it("the answering team decides together, accept included", () => {
+    let s = newBura(5);
+    const leader = s.turn;
+    const a1 = (leader + 1) % 4;
+    const a2 = (leader + 3) % 4;
+    s = applyBura(s, leader, { t: "raise" });
+    s = applyBura(s, s.turn, { t: "approve", yes: true });
+    // One partner can't accept alone: the other partner is asked.
+    s = applyBura(s, a1, { t: "respond", answer: "accept" });
+    expect(s.stake).toBe(1);
+    expect(s.turn).toBe(a2);
+    expect(s.raise!.stage).toBe("answerPartner");
+    // Partner wants to give up instead: back to the first partner.
+    s = applyBura(s, a2, { t: "respond", answer: "fold" });
+    expect(s.turn).toBe(a1);
+    expect(s.raise!.stage).toBe("answerBack");
+    expect(s.raise!.counter).toBe("fold");
+    s = applyBura(s, a1, { t: "respond", answer: "fold" });
+    expect(s.phase).toBe("roundOver");
+    expect(s.match[leader % 2]).toBe(1);
+
+    // Same pick from both partners: done straight away (raise again).
+    let r = newBura(5);
+    const l = r.turn;
+    r = applyBura(r, l, { t: "raise" });
+    r = applyBura(r, r.turn, { t: "approve", yes: true });
+    r = applyBura(r, (l + 1) % 4, { t: "respond", answer: "raise" });
+    r = applyBura(r, (l + 3) % 4, { t: "respond", answer: "raise" });
+    expect(r.stake).toBe(2);
+    expect(r.raise!.to).toBe(3);
+    expect(r.raise!.stage).toBe("answer");
+    expect(r.turn).toBe((l + 2) % 4); // the raising team answers "se" now
+
+    // Still disagree after the second pick: accepted.
+    let d = newBura(5);
+    const l3 = d.turn;
+    d = applyBura(d, l3, { t: "raise" });
+    d = applyBura(d, d.turn, { t: "approve", yes: true });
+    d = applyBura(d, (l3 + 1) % 4, { t: "respond", answer: "raise" });
+    d = applyBura(d, (l3 + 3) % 4, { t: "respond", answer: "fold" });
+    d = applyBura(d, (l3 + 1) % 4, { t: "respond", answer: "raise" });
+    expect(d.raise).toBeNull();
+    expect(d.stake).toBe(2);
+    expect(d.turn).toBe(l3);
+  });
+
+  it("everyone sees every card on the table and the trump card", () => {
+    let s = newBura(7);
+    const leader = s.turn;
+    s = applyBura(s, leader, { t: "lead", cards: [s.hands[leader][0].id] });
+    const next = s.turn;
+    s = applyBura(s, next, { t: "answer", cards: [s.hands[next][0].id] });
+    for (const seat of [0, 1, 2, 3, null]) {
+      const v = buraView(s, seat);
+      expect(v.trick!.plays.every((p) => p.cards.every((c) => c !== null))).toBe(true);
+      expect(v.trumpCard).toEqual(s.trumpCard);
+    }
+    s.stock = [];
+    expect(buraView(s, 0).trumpCard).toEqual(s.trumpCard);
+    expect(buraView(s, 0).trumpInStock).toBe(false);
   });
 
   it("the team that won the round deals the next one", () => {
