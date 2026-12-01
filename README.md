@@ -65,17 +65,17 @@ Engine: `src/bura/engine.ts`, bot: `src/bura/bot.ts`.
 | Deck | 36 cards, 6–A. Order A > 10 > K > Q > J > 9 > 8 > 7 > 6. Points A 11, 10 10, K 4, Q 3, J 2 (120 in all). |
 | Deal | First round: a random card picks the dealing team (red = seats 0 & 2, black = 1 & 3). Later: a player of the team that won the last round deals (partners take turns); after a tie the deal moves left. 5 cards each; the next card is trump and lies under the stock, drawn last. |
 | Lead | The player after the dealer leads first, then the trick winner. Lead 1–5 cards of one suit. |
-| Answer | Everyone plays the same number of cards. A set takes the trick over only if it beats the **current winning set** one-for-one (higher card of the same suit, or a trump against a non-trump); the highest beater wins. Cards that don't beat go face down. |
+| Answer | Everyone plays the same number of cards. A set takes the trick over only if it beats the **current winning set** one-for-one (higher card of the same suit, or a trump against a non-trump); the highest beater wins. Every card on the table is shown face up to all players; the ones that don't beat are greyed out. |
 | Refill | From the trick winner clockwise, one card at a time, up to 5 while the stock lasts. |
 | Malyutka | All 5 cards of one non-trump suit may be played when answering any lead. It becomes the winning set; everyone who already played adds cards up to 5. |
 | Bura | 5 trumps, shown on your turn: your team wins the round at its value. |
-| Raises | Before leading: davi ×2, se ×3, chari ×4, panji ×5, shashi ×6. The partner must approve; then the other team answers (accept, raise again, give up). Raising again or giving up also needs both answering partners; if they disagree, it counts as accepted. Teams alternate. Giving up scores the value before the raise. No raises in the round after a team first reaches 10. |
+| Raises | Before leading: davi ×2, se ×3, chari ×4, panji ×5, shashi ×6. The partner must approve; then the other team answers (accept, raise again, give up). The answering team decides together: one partner suggests accept / raise again / give up, the other partner picks too. Same pick = done; a different pick goes back to the first partner, who can take it; if they still disagree, it counts as accepted. Teams alternate. Giving up scores the value before the raise. No raises in the round after a team first reaches 10. |
 | Round | Counted by the server after the last trick: 61+ wins the round's value, 60–60 is a tie. No penalties. |
 | Match | First team to 11. Rated as one team game (same Elo as Joker pairs), stored with mode `bura`; the match summary holds every round. |
 
 WebSocket move: `bura {action}` where `action` is one of `lead {cards}`, `answer {cards}`,
 `topUp {cards}`, `bura`, `raise`, `approve {yes}`, `respond {answer: "accept"|"raise"|"fold"}`.
-The view (`game.kind = "bura"`) hides other hands and face-down cards.
+The view (`game.kind = "bura"`) hides other hands only; `trumpCard` is always sent (`trumpInStock` says if it still lies under the stock).
 
 ## Poker (no-limit Texas Hold'em cash table)
 
@@ -89,6 +89,17 @@ Chosen with the project owner: a cash table with play chips, never rated.
 - Not responding: the usual warning minute, then a bot checks or folds for the player; after two more minutes they lose the seat. No rating points are taken.
 - The host ends the session (`end`); the final view lists every player's net chips, including people who left (`ledger`). Nothing is written to match history.
 - Messages: `{ t: "poker", action: { t: "fold" | "check" | "call" } | { t: "raise", to } | { t: "rebuy" } }`, `{ t: "stand" }`, `{ t: "end" }`, plus `seat` / `addBot` / `removeSeat`, which also work during a poker game.
+
+## Backgammon (2 players, match play)
+
+`POST /api/rooms { game: "backgammon" }`, or switch a lobby with `config { game: "backgammon", matchTo }`.
+
+- Standard rules: 15 checkers each, opening roll (one die each, higher moves first with both), doubles played four times, use as many dice as possible (the higher die if only one fits), hit blots go to the bar and must enter first, bearing off once all 15 are home (a higher die bears off from the highest point).
+- Doubling cube (no beavers, no Jacoby since this is match play). Single game = cube, gammon = 2 x cube, backgammon = 3 x cube. Crawford rule: no doubling in the game right after a player first reaches match length - 1.
+- Match length: 1, 3, 5, 7 or 11 points (default 5).
+- Rated like the other games (FIDE Elo, one game between two players; the bot counts as 1500). Not responding: same as Joker (warning, -5 and a bot plays, kicked after 2 more minutes).
+- An empty seat is filled by a bot at the start. Players move one checker at a time and can undo until they press done.
+- Messages: `{ t: "bg", action: { t: "roll" | "double" | "take" | "drop" | "undo" | "done" } | { t: "move", from: index | "bar", die } }`. Board indexes are from seat 0's side: index 0 is seat 0's 1-point; seat 0 moves down, seat 1 up.
 
 ## Mafia (6-12 players, voice)
 
