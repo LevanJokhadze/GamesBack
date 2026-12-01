@@ -13,8 +13,10 @@
 //   it becomes the winning set and everyone who already played tops up to 5 cards.
 // - Bura: 5 trumps in hand, shown on your turn, wins the round at its current value.
 // - Raises davi x2 ... shashi x6: proposed by the leader before leading, both partners must agree,
-//   then the other team answers (accept, raise again, give up). If the answering partners
-//   disagree, the raise counts as accepted.
+//   then the other team answers together: one partner suggests (accept, raise again, give up),
+//   the other picks too. Same pick = done; a different pick goes back to the first partner, who
+//   can take it. If they still disagree, the raise counts as accepted.
+// - Every card played to the table is shown face up to everyone.
 // - 61+ of 120 points wins the round, 60-60 is a tie. No penalties. Match to 11.
 // - First round: a random card picks the dealing team (red = team 0, black = team 1).
 //   Later rounds: a player of the team that won the last round deals.
@@ -74,7 +76,8 @@ export interface Trick {
   topUps: number[];
 }
 
-export type RaiseStage = "partner" | "answer" | "answerPartner";
+export type RaiseStage = "partner" | "answer" | "answerPartner" | "answerBack";
+export type RaiseAnswer = "accept" | "raise" | "fold";
 
 export interface Raise {
   /** Seat that proposed the raise. */
@@ -84,9 +87,12 @@ export interface Raise {
   /** Stake if accepted. */
   to: number;
   stage: RaiseStage;
-  /** Answering player (stage answer / answerPartner). */
+  /** Answering player (stage answer / answerPartner / answerBack). */
   answerer: number | null;
-  answer: "raise" | "fold" | null;
+  /** What the answering player suggested. */
+  answer: RaiseAnswer | null;
+  /** What their partner picked instead (stage answerBack). */
+  counter: RaiseAnswer | null;
 }
 
 export interface RoundResult {
@@ -262,7 +268,7 @@ export function buraActor(s: BuraState): number | null {
 /** What the player to act needs to do. */
 export function buraNeed(s: BuraState): "lead" | "answer" | "topUp" | "approve" | "respond" | null {
   if (s.phase !== "playing") return null;
-  if (s.raise) return s.raise.stage === "answer" ? "respond" : "approve";
+  if (s.raise) return s.raise.stage === "partner" ? "approve" : "respond";
   if (!s.trick) return "lead";
   if (s.trick.topUps.length && s.trick.plays.length === 4) return "topUp";
   return "answer";
@@ -339,13 +345,13 @@ export function applyBura(state: BuraState, seat: number, a: BuraAction): BuraSt
     }
     case "raise": {
       if (!canRaise(s, seat)) throw new BuraError("You can't raise now");
-      s.raise = { by: seat, leader: seat, to: s.stake + 1, stage: "partner", answerer: null, answer: null };
+      s.raise = { by: seat, leader: seat, to: s.stake + 1, stage: "partner", answerer: null, answer: null, counter: null };
       s.turn = partnerOf(seat);
       return s;
     }
     case "approve": {
       const r = s.raise;
-      if (!r || r.stage === "answer") throw new BuraError("Nothing to approve");
+      if (!r) throw new BuraError("Nothing to approve");
       const yes = Boolean(a.yes);
       if (r.stage === "partner") {
         if (!yes) {
@@ -358,28 +364,24 @@ export function applyBura(state: BuraState, seat: number, a: BuraAction): BuraSt
         s.turn = r.answerer;
         return s;
       }
-      // answerPartner: both answering partners agreed to raise again or to give up.
-      if (!yes) return acceptRaise(s);
-      if (r.answer === "fold") return endRound(s, teamOf(r.by), "fold", r.answerer);
-      // Raise again: the first raise is accepted and the other team must answer the new one.
-      s.stake = r.to;
-      s.lastRaiseTeam = teamOf(r.by);
-      const by = r.answerer!;
-      s.raise = { by, leader: r.leader, to: s.stake + 1, stage: "answer", answerer: nextSeat(by), answer: null };
-      s.turn = nextSeat(by);
-      return s;
+      // Older clients: agree = same pick as the partner, disagree = accept.
+      if (r.stage === "answerPartner") return applyTeamAnswer(s, yes ? r.answer! : "accept");
+      if (r.stage === "answerBack") return teamAnswer(s, yes ? r.counter! : r.answer!);
+      throw new BuraError("Nothing to approve");
     }
     case "respond": {
       const r = s.raise;
-      if (!r || r.stage !== "answer") throw new BuraError("Nothing to answer");
-      if (a.answer === "accept") return acceptRaise(s);
-      if (a.answer === "raise") {
-        if (r.to >= MAX_STAKE || s.crawford) throw new BuraError("You can't raise higher");
-      } else if (a.answer !== "fold") throw new BuraError("Bad answer");
-      r.answer = a.answer;
-      r.stage = "answerPartner";
-      s.turn = partnerOf(r.answerer!);
-      return s;
+      if (!r || r.stage === "partner") throw new BuraError("Nothing to answer");
+      if (a.answer !== "accept" && a.answer !== "raise" && a.answer !== "fold") throw new BuraError("Bad answer");
+      if (a.answer === "raise" && (r.to >= MAX_STAKE || s.crawford)) throw new BuraError("You can't raise higher");
+      if (r.stage === "answer") {
+        // First partner suggests; the other partner decides with them.
+        r.answer = a.answer;
+        r.stage = "answerPartner";
+        s.turn = partnerOf(r.answerer!);
+        return s;
+      }
+      return teamAnswer(s, a.answer);
     }
     case "lead": {
       if (s.raise || s.trick) throw new BuraError("You can't lead now");
@@ -435,6 +437,34 @@ export function applyBura(state: BuraState, seat: number, a: BuraAction): BuraSt
     default:
       throw new BuraError("Unknown action");
   }
+}
+
+/** The answering team's second pick (partner, then the first partner again). */
+function teamAnswer(s: BuraState, pick: RaiseAnswer): BuraState {
+  const r = s.raise!;
+  if (r.stage === "answerPartner") {
+    if (pick === r.answer) return applyTeamAnswer(s, pick);
+    // Partner wants something else: back to the first partner, who can take it.
+    r.counter = pick;
+    r.stage = "answerBack";
+    s.turn = r.answerer!;
+    return s;
+  }
+  // answerBack: the first partner took the partner's pick, or they still disagree (accepted).
+  return applyTeamAnswer(s, pick === r.counter ? pick : "accept");
+}
+
+function applyTeamAnswer(s: BuraState, pick: RaiseAnswer): BuraState {
+  const r = s.raise!;
+  if (pick === "accept") return acceptRaise(s);
+  if (pick === "fold") return endRound(s, teamOf(r.by), "fold", r.answerer);
+  // Raise again: the first raise is accepted and the other team must answer the new one.
+  s.stake = r.to;
+  s.lastRaiseTeam = teamOf(r.by);
+  const by = r.answerer!;
+  s.raise = { by, leader: r.leader, to: s.stake + 1, stage: "answer", answerer: nextSeat(by), answer: null, counter: null };
+  s.turn = nextSeat(by);
+  return s;
 }
 
 function acceptRaise(s: BuraState): BuraState {
@@ -530,11 +560,8 @@ export function buraAutoDelay(s: BuraState): number | null {
 // ---------- What a player may see ----------
 
 export function buraView(s: BuraState, seat: number | null) {
-  const hide = (p: TrickPlay) => ({
-    seat: p.seat,
-    cards: p.cards.map((c, i) => (p.up[i] || p.seat === seat ? c : null)),
-    up: p.up,
-  });
+  // Every card on the table is shown to everyone; `up` only marks the cards that beat.
+  const hide = (p: TrickPlay) => ({ seat: p.seat, cards: p.cards.slice(), up: p.up });
   const t = s.trick;
   const mine = seat !== null && s.turn === seat && s.phase === "playing";
   return {
@@ -547,8 +574,10 @@ export function buraView(s: BuraState, seat: number | null) {
     dealer: s.dealer,
     turn: s.turn,
     trump: s.trump,
-    /** Visible while it lies under the stock. */
-    trumpCard: s.stock.length ? s.trumpCard : null,
+    /** The card that set trump; always shown so everyone knows it. */
+    trumpCard: s.trumpCard,
+    /** Is it still lying under the stock? */
+    trumpInStock: s.stock.length > 0,
     stockCount: s.stock.length,
     handCounts: s.hands.map((h) => h.length),
     hand: seat !== null ? s.hands[seat] : [],
