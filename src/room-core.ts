@@ -20,6 +20,7 @@ import {
   newGame,
   visibleHand,
 } from "./engine";
+import { RatedGame, titleFor } from "./ratings";
 import { BuraAction, BuraState, applyBura, buraActor, buraAutoDelay, buraBot, buraView, newBura } from "./bura";
 import {
   BIG_BLINDS,
@@ -125,15 +126,26 @@ export interface RoomHost {
    */
   resolveUser?(token: string): Promise<UserInfo | null>;
   rateGame?(game: FinishedGame): Promise<{ matchId: string; changes: (RatingChange | null)[] }>;
-  /** Takes rating points from a player who stopped playing; returns the new rating. */
-  penalize?(userId: string, amount: number, reason: string, roomCode: string): Promise<number | null>;
+  /** Takes rating points from a player who stopped playing (Master Elo and, in a rated game, that game's Elo); returns the new ratings. */
+  penalize?(
+    userId: string,
+    amount: number,
+    reason: string,
+    roomCode: string,
+    game: RatedGame | null,
+  ): Promise<{ rating: number; gameRating: number | null } | null>;
 }
 
 export interface UserInfo {
   id: string;
   name: string;
   avatarUrl: string | null;
+  /** Master Elo. */
   rating: number;
+  /** Elo per rated game. */
+  ratings?: Partial<Record<RatedGame, number>>;
+  /** Rated games played in total (for the Master / GrandMaster title). */
+  games?: number;
 }
 
 export interface FinishedGame {
@@ -153,10 +165,18 @@ export interface FinishedGame {
   pulkas: unknown[];
 }
 
+/** Master Elo change, plus the change of the game's own Elo. */
 export interface RatingChange {
   before: number;
   after: number;
   delta: number;
+  game?: { key: RatedGame; before: number; after: number; delta: number };
+}
+
+/** The Elo a room's game counts for (null: not rated). */
+export function ratedGameOfRoom(game: GameKind | undefined): RatedGame | null {
+  const g = game ?? "joker";
+  return g === "joker" || g === "bura" || g === "backgammon" ? g : null;
 }
 
 interface Seat {
@@ -164,7 +184,12 @@ interface Seat {
   name: string;
   userId?: string | null;
   avatarUrl?: string | null;
+  /** Master Elo. */
   rating?: number | null;
+  /** Elo per rated game. */
+  ratings?: Partial<Record<RatedGame, number>> | null;
+  /** Rated games played in total. */
+  games?: number | null;
   /** Stopped responding: a bot plays for them until they come back or this time passes. */
   afkKickAt?: number | null;
   /** Removed from the match for not coming back; a bot plays the seat. */
@@ -511,7 +536,7 @@ export class RoomCore {
         return;
       }
       playerId = `u_${user.id}`;
-      profile = { name: user.name, userId: user.id, avatarUrl: user.avatarUrl, rating: user.rating };
+      profile = { name: user.name, userId: user.id, avatarUrl: user.avatarUrl, rating: user.rating, ratings: user.ratings ?? null, games: user.games ?? null };
     } else {
       playerId = String(msg.playerId ?? "").slice(0, 64);
       if (!/^[A-Za-z0-9_-]{8,64}$/.test(playerId)) throw new RuleError("Bad player id");
@@ -569,7 +594,11 @@ export class RoomCore {
       d.ratingChanges = changes.changes;
       d.matchId = changes.matchId;
       changes.changes.forEach((c, i) => {
-        if (c && d.seats[i]) d.seats[i]!.rating = c.after;
+        const s = d.seats[i];
+        if (!c || !s) return;
+        s.rating = c.after;
+        if (c.game) s.ratings = { ...s.ratings, [c.game.key]: c.game.after };
+        if (s.games != null) s.games += 1;
       });
     } catch (e) {
       console.error("rating failed", e);
@@ -879,6 +908,12 @@ export class RoomCore {
     return Date.now() + TURN_MS + extra;
   }
 
+  private seatRating(s: Seat): number | null {
+    if (s.rating == null) return null;
+    const g = ratedGameOfRoom(this.data!.config.game);
+    return (g && s.ratings?.[g]) ?? s.rating;
+  }
+
   private notice(n: SysNotice): void {
     const d = this.data!;
     d.chat.push({ seat: null, name: "", text: "", at: Date.now(), sys: n });
@@ -888,8 +923,12 @@ export class RoomCore {
   private async penalize(seat: Seat, amount: number, reason: string): Promise<number | undefined> {
     if (!seat.userId || !this.host.penalize) return undefined;
     try {
-      const r = await this.host.penalize(seat.userId, amount, reason, this.data!.code);
-      if (r !== null) seat.rating = r;
+      const game = ratedGameOfRoom(this.data!.config.game);
+      const r = await this.host.penalize(seat.userId, amount, reason, this.data!.code, game);
+      if (r) {
+        seat.rating = r.rating;
+        if (game && r.gameRating !== null) seat.ratings = { ...seat.ratings, [game]: r.gameRating };
+      }
       return amount;
     } catch (e) {
       console.error("penalty failed", e);
@@ -1202,7 +1241,11 @@ export class RoomCore {
           ? {
               name: s.name,
               avatarUrl: s.avatarUrl ?? null,
-              rating: s.rating ?? null,
+              /** The Elo of this table's game (Master Elo at unrated tables). */
+              rating: this.seatRating(s),
+              /** Master Elo. */
+              masterRating: s.rating ?? null,
+              title: s.userId && s.games != null ? titleFor(s.games) : null,
               userId: s.userId ?? null,
               bot: s.playerId === null,
               connected: s.playerId === null || online.has(s.playerId),

@@ -94,7 +94,7 @@ describe("players who stop responding", () => {
         penalize: async (userId, amount, reason) => {
           penalties.push([userId, amount, reason]);
           rating.set(userId, rating.get(userId)! - amount);
-          return rating.get(userId)!;
+          return { rating: rating.get(userId)!, gameRating: null };
         },
       };
       const room = new RoomCore(host, null);

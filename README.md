@@ -130,6 +130,23 @@ Everyone starts at 1500.
 
 Code: `src/engine/elo.ts`, applied in `src/store.ts` inside one transaction per game.
 
+### Per-game Elo, Master Elo and titles
+
+- **Per-game Elo** (`user_game_ratings`): Joker (online and score sheets), Bura and Backgammon each
+  have their own Elo. It moves only with games of that kind, against the opponents' Elo in that
+  game, with that game's own K-factor (40 for a player's first 30 games of it).
+- **Master Elo** (`users.rating`): one Elo over all rated games together. It moves with every rated
+  game, against the opponents' Master Elo. It is the rating every player had before per-game Elo,
+  so nobody's number changed when it came in.
+- **Titles** by rated games in total: **Master** after more than 10, **GrandMaster** after more than 15
+  (`src/ratings.ts`).
+- Penalties for not responding or leaving come off both the Master Elo and the Elo of the game being
+  played (`rating_penalties.game`).
+- On the first start with this code, the one-off `per_game_elo_2026_12_01` (in `PgStore.init()`)
+  builds every per-game Elo by replaying all stored games and penalties in time order, fills
+  `game_players.game_rating_before/after`, and gives the +30 Elo of 2026-11-22 once (Master and every
+  game played). Old values go to `per_game_elo_2026_12_01_backup_*` and `elo_bonus_2026_11_22_backup*`.
+
 ## Score sheet (games played in person)
 
 For games played with real cards. One player (the scorekeeper) creates a sheet with **four
@@ -176,7 +193,7 @@ npm run simulate   # play 200 bot-only games and print bot accuracy
 | POST | `/api/login` | `{nickname, password}` (nickname in any case) → `{token, user}` for this device |
 | POST | `/api/logout` | Ends this device's session |
 | GET / PUT | `/api/me` | Your profile / change it, including `password` (`Authorization: Bearer <token>`) |
-| GET | `/api/leaderboard?limit=100` | Rated players by rating |
+| GET | `/api/leaderboard?limit=100&game=` | Rated players by Master Elo, or by `game=joker\|bura\|backgammon` Elo |
 | GET | `/api/users/:id` | Profile and the last 20 games |
 | GET | `/api/users/:id/games?limit=20&before=<ISO time>` | Match history, newest first, paged |
 | GET | `/api/users/:id/avatar` | Profile photo |

@@ -10,6 +10,7 @@ import { Conn, RoomCore, UserInfo, parseGame } from "./room-core";
 import { InputError, User, makeStore, parseAvatar } from "./store";
 import { Conflict, Forbidden, NotFound, Sheets } from "./offline";
 import { RuleError } from "./engine/game";
+import { RATED_GAMES, parseRatedGame, titleFor } from "./ratings";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const ALLOWED = (process.env.ALLOWED_ORIGINS ?? "*").split(",").map((s) => s.trim()).filter(Boolean);
@@ -34,7 +35,14 @@ function avatarUrl(u: User): string {
 }
 
 function userInfo(u: User): UserInfo {
-  return { id: u.id, name: u.nickname, avatarUrl: avatarUrl(u), rating: u.rating };
+  return {
+    id: u.id,
+    name: u.nickname,
+    avatarUrl: avatarUrl(u),
+    rating: u.rating,
+    ratings: Object.fromEntries(RATED_GAMES.map((g) => [g, u.ratings[g].rating])),
+    games: u.games,
+  };
 }
 
 function publicUser(u: User) {
@@ -47,6 +55,9 @@ function publicUser(u: User) {
     games: u.games,
     wins: u.wins,
     peak: u.peak,
+    /** Elo per rated game; `rating` above is the Master Elo. */
+    ratings: u.ratings,
+    title: titleFor(u.games),
     avatarUrl: avatarUrl(u),
   };
 }
@@ -82,7 +93,7 @@ function makeRoom(code: string): RoomEntry {
         return u ? userInfo(u) : null;
       },
       rateGame: (game) => store.rateGame(game),
-      penalize: (userId, amount, reason, code) => store.penalize(userId, amount, reason, code),
+      penalize: (userId, amount, reason, code, game) => store.penalize(userId, amount, reason, code, game),
       setTimer: async (at) => {
         clearTimeout(entry.timer);
         entry.timer = setTimeout(() => run(entry, () => entry.core.onTimer()), Math.max(0, at - Date.now()));
@@ -255,7 +266,8 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
   }
   if (url.pathname === "/api/leaderboard") {
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100));
-    const rows = await store.leaderboard(limit);
+    // ?game=joker|bura|backgammon ranks by that game's Elo; without it, by Master Elo.
+    const rows = await store.leaderboard(limit, parseRatedGame(url.searchParams.get("game")));
     return send(req, res, 200, { players: rows.map((u) => ({ ...publicUser(u), rank: u.rank })) });
   }
   if (url.pathname === "/api/users/search" && req.method === "GET") {
