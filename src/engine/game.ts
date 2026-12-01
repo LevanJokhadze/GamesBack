@@ -309,6 +309,16 @@ export function playCard(state: GameState, seat: number, cardId: string, joker?:
   return s;
 }
 
+/**
+ * A last card that is played by itself, so nobody waits on (or is timed out for) a move with
+ * no choice. A joker is left to the player: high or low still changes who takes the trick.
+ */
+export function autoLastCard(s: GameState): Card | null {
+  if (s.phase !== "playing") return null;
+  const hand = s.hands[s.turn];
+  return hand.length === 1 && !hand[0].joker ? hand[0] : null;
+}
+
 export function dealPoints(bid: number, took: number, handSize: number, khishti: number): number {
   if (bid === took) {
     if (bid === handSize && handSize > 1) return 100 * handSize;
