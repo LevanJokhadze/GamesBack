@@ -11,6 +11,7 @@ import { DEFAULT_CONFIG, GameConfig, RuleError, SEATS } from "./engine/game";
 import { SheetDeal, SheetScore, scoreSheet, sheetDealer, sheetSizes, validateSheet } from "./engine/sheet";
 import type { RatingChange } from "./room-core";
 import { InputError, Store, User } from "./store";
+import { Title, titleFor } from "./ratings";
 
 export type SheetStatus = "recording" | "pending" | "rated" | "cancelled";
 
@@ -44,7 +45,9 @@ export interface SheetPlayer {
   nickname: string;
   firstName: string;
   lastName: string;
+  /** Joker Elo (a score sheet is a Joker game). */
   rating: number;
+  title: Title | null;
   avatarUrl: string;
 }
 
@@ -93,8 +96,8 @@ export class Sheets {
       ...s,
       players: users.map((u, i) =>
         u
-          ? { id: u.id, nickname: u.nickname, firstName: u.firstName, lastName: u.lastName, rating: u.rating, avatarUrl: this.avatarUrl(u) }
-          : { id: s.players[i], nickname: "?", firstName: "", lastName: "", rating: 0, avatarUrl: "" },
+          ? { id: u.id, nickname: u.nickname, firstName: u.firstName, lastName: u.lastName, rating: u.ratings.joker.rating, title: titleFor(u.games), avatarUrl: this.avatarUrl(u) }
+          : { id: s.players[i], nickname: "?", firstName: "", lastName: "", rating: 0, title: null, avatarUrl: "" },
       ),
       score,
       dealer: score.complete ? -1 : sheetDealer(s.firstDealer, next),

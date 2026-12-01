@@ -8,16 +8,33 @@ import { BOT_RATING, START_RATING, eloDeltas } from "./engine/elo";
 import { rankingScores } from "./engine/game";
 import type { FinishedGame, RatingChange } from "./room-core";
 import type { OfflineSheet } from "./offline";
+import {
+  GameRating,
+  HistoryGame,
+  HistoryPenalty,
+  RATED_GAMES,
+  RatedGame,
+  emptyRatings,
+  freshRating,
+  gameDeltas,
+  ratedGameOf,
+  rebuildGameRatings,
+} from "./ratings";
 
 export interface User {
   id: string;
   nickname: string;
   firstName: string;
   lastName: string;
+  /** Master Elo: one Elo over all rated games together. */
   rating: number;
+  /** Rated games played in total (all games). */
   games: number;
   wins: number;
+  /** Highest Master Elo reached. */
   peak: number;
+  /** Elo per rated game (1500 and 0 games where not played yet). */
+  ratings: Record<RatedGame, GameRating>;
   avatarVersion: number;
   createdAt: string;
   /** Can log in with nickname + password on any device. */
@@ -36,10 +53,16 @@ export interface GameRecord {
   source: string;
   mode: string;
   pairs: boolean;
+  /** Which game's Elo this game counted for. */
+  game: RatedGame;
   score: number;
   place: number;
+  /** Master Elo. */
   ratingBefore: number;
   ratingAfter: number;
+  /** Elo in this game (null for games recorded before per-game Elo, until the rebuild). */
+  gameRatingBefore: number | null;
+  gameRatingAfter: number | null;
   /** Everyone at the table, by seat. */
   players: { name: string; userId: string | null; score: number; place: number }[];
 }
@@ -54,6 +77,8 @@ export interface MatchPlayer {
   place: number;
   ratingBefore: number | null;
   ratingAfter: number | null;
+  gameRatingBefore: number | null;
+  gameRatingAfter: number | null;
 }
 
 export interface Match {
@@ -61,6 +86,7 @@ export interface Match {
   finishedAt: string;
   source: string;
   mode: string;
+  game: RatedGame;
   khishti: number;
   /** Played in pairs: seats 0 & 2 against 1 & 3; `place` is the team's place. */
   pairs: boolean;
@@ -69,6 +95,13 @@ export interface Match {
 }
 
 export class InputError extends Error {}
+
+export interface PenaltyResult {
+  /** New Master Elo. */
+  rating: number;
+  /** New Elo in the game, when the penalty was taken in a rated game. */
+  gameRating: number | null;
+}
 
 export interface ProfilePatch {
   nickname?: string;
@@ -97,13 +130,14 @@ export interface Store {
   userById(id: string): Promise<User | null>;
   updateProfile(id: string, p: ProfilePatch): Promise<User>;
   avatar(id: string): Promise<Avatar | null>;
-  leaderboard(limit: number): Promise<(User & { rank: number })[]>;
+  /** Players by Master Elo, or by their Elo in one game (only players who played it). */
+  leaderboard(limit: number, game?: RatedGame | null): Promise<(User & { rank: number })[]>;
   /** Games of a player, newest first; `before` is an ISO time for paging. */
   recentGames(id: string, limit: number, before?: string): Promise<GameRecord[]>;
   match(id: string): Promise<Match | null>;
   rateGame(game: FinishedGame): Promise<{ matchId: string; changes: (RatingChange | null)[] }>;
-  /** Takes rating points for leaving or not responding; returns the new rating. */
-  penalize(userId: string, amount: number, reason: string, roomCode: string): Promise<number | null>;
+  /** Takes rating points (Master Elo, and the game's Elo) for leaving or not responding; returns the new ratings. */
+  penalize(userId: string, amount: number, reason: string, roomCode: string, game: RatedGame | null): Promise<PenaltyResult | null>;
   /** Players whose nickname or name starts with (or contains) `q`, for picking players. */
   searchUsers(q: string, limit: number): Promise<User[]>;
   sheetGet(id: string): Promise<OfflineSheet | null>;
@@ -200,20 +234,22 @@ function places(totals: number[], pairs = false): number[] {
   return r.map((t) => 1 + r.filter((o) => o > t).length);
 }
 
-/** Pure rating step shared by both stores. */
+/** Pure rating step shared by both stores: the Master Elo and the game's own Elo. */
 function computeChanges(game: FinishedGame, users: Map<string, User>): (RatingChange | null)[] {
-  const scores = rankingScores(game.totals, Boolean(game.pairs));
-  const players = game.userIds.map((id, i) => {
-    const u = id ? users.get(id) : undefined;
-    return u
-      ? { rating: u.rating, games: u.games, peak: u.peak, score: scores[i] }
-      : { rating: BOT_RATING, games: 1000, peak: BOT_RATING, score: scores[i] };
-  });
-  const deltas = eloDeltas(players, { pairs: Boolean(game.pairs) });
-  return game.userIds.map((id, i) => {
-    const u = id ? users.get(id) : undefined;
+  const key = ratedGameOf(game.mode);
+  const pairs = Boolean(game.pairs);
+  const us = game.userIds.map((id) => (id ? users.get(id) ?? null : null));
+  const master = gameDeltas(game.totals, pairs, us);
+  const own = gameDeltas(game.totals, pairs, us.map((u) => (u ? u.ratings[key] : null)));
+  return us.map((u, i) => {
     if (!u) return null;
-    return { before: u.rating, after: u.rating + deltas[i], delta: deltas[i] };
+    const g = u.ratings[key].rating;
+    return {
+      before: u.rating,
+      after: u.rating + master[i]!,
+      delta: master[i]!,
+      game: { key, before: g, after: g + own[i]!, delta: own[i]! },
+    };
   });
 }
 
@@ -277,6 +313,7 @@ export class MemoryStore implements Store {
       games: 0,
       wins: 0,
       peak: START_RATING,
+      ratings: emptyRatings(),
       avatarVersion: 1,
       createdAt: new Date().toISOString(),
       hasPassword: true,
@@ -287,7 +324,7 @@ export class MemoryStore implements Store {
 
   private pub(u: User & { tokenHash: string; avatar: Avatar; passwordHash: string | null }): User {
     const { tokenHash: _t, avatar: _a, passwordHash, ...rest } = u;
-    return { ...rest, hasPassword: !!passwordHash };
+    return { ...rest, ratings: structuredClone(rest.ratings), hasPassword: !!passwordHash };
   }
 
   async login(nickname: string, password: string) {
@@ -338,12 +375,13 @@ export class MemoryStore implements Store {
     return this.users.get(id)?.avatar ?? null;
   }
 
-  async leaderboard(limit: number) {
-    return [...this.users.values()]
-      .filter((u) => u.games > 0)
-      .sort((a, b) => b.rating - a.rating || a.createdAt.localeCompare(b.createdAt))
-      .slice(0, limit)
-      .map((u, i) => ({ ...this.pub(u), rank: i + 1 }));
+  async leaderboard(limit: number, game?: RatedGame | null) {
+    const r = (u: User) => (game ? u.ratings[game].rating : u.rating);
+    const sorted = [...this.users.values()]
+      .filter((u) => (game ? u.ratings[game].games : u.games) > 0)
+      .sort((a, b) => r(b) - r(a) || a.createdAt.localeCompare(b.createdAt));
+    // Equal ratings share a rank (like SQL rank()).
+    return sorted.slice(0, limit).map((u) => ({ ...this.pub(u), rank: 1 + sorted.filter((o) => r(o) > r(u)).length }));
   }
 
   async recentGames(id: string, limit: number, before?: string) {
@@ -360,10 +398,13 @@ export class MemoryStore implements Store {
           source: g.game.source ?? "online",
           mode: g.game.mode,
           pairs: Boolean(g.game.pairs),
+          game: ratedGameOf(g.game.mode),
           score: g.game.totals[i],
           place: pl[i],
           ratingBefore: g.changes[i]!.before,
           ratingAfter: g.changes[i]!.after,
+          gameRatingBefore: g.changes[i]!.game?.before ?? null,
+          gameRatingAfter: g.changes[i]!.game?.after ?? null,
           players: g.game.names.map((name, s) => ({ name, userId: g.game.userIds[s], score: g.game.totals[s], place: pl[s] })),
         };
       });
@@ -378,6 +419,7 @@ export class MemoryStore implements Store {
       finishedAt: g.finishedAt,
       source: g.game.source ?? "online",
       mode: g.game.mode,
+      game: ratedGameOf(g.game.mode),
       khishti: g.game.khishti,
       pairs: Boolean(g.game.pairs),
       pulkas: g.game.pulkas,
@@ -394,16 +436,19 @@ export class MemoryStore implements Store {
           place: pl[s],
           ratingBefore: g.changes[s]?.before ?? null,
           ratingAfter: g.changes[s]?.after ?? null,
+          gameRatingBefore: g.changes[s]?.game?.before ?? null,
+          gameRatingAfter: g.changes[s]?.game?.after ?? null,
         };
       }),
     };
   }
 
-  async penalize(userId: string, amount: number) {
+  async penalize(userId: string, amount: number, _reason: string, _roomCode: string, game: RatedGame | null) {
     const u = this.users.get(userId);
     if (!u) return null;
     u.rating -= amount;
-    return u.rating;
+    if (game) u.ratings[game].rating -= amount;
+    return { rating: u.rating, gameRating: game ? u.ratings[game].rating : null };
   }
 
   async rateGame(game: FinishedGame) {
@@ -419,6 +464,13 @@ export class MemoryStore implements Store {
       u.games += 1;
       if (pl[i] === 1) u.wins += 1;
       u.peak = Math.max(u.peak, c.after);
+      if (c.game) {
+        const r = u.ratings[c.game.key];
+        r.rating = c.game.after;
+        r.games += 1;
+        if (pl[i] === 1) r.wins += 1;
+        r.peak = Math.max(r.peak, c.game.after);
+      }
     });
     const matchId = randomUUID();
     this.games.push({ id: matchId, finishedAt: new Date().toISOString(), game, changes });
@@ -496,9 +548,48 @@ CREATE TABLE IF NOT EXISTS offline_sheets (
   data jsonb NOT NULL
 );
 CREATE INDEX IF NOT EXISTS offline_sheets_players_idx ON offline_sheets USING gin (players);
+CREATE TABLE IF NOT EXISTS user_game_ratings (
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  game text NOT NULL,
+  rating int NOT NULL DEFAULT ${START_RATING},
+  games int NOT NULL DEFAULT 0,
+  wins int NOT NULL DEFAULT 0,
+  peak int NOT NULL DEFAULT ${START_RATING},
+  PRIMARY KEY (user_id, game)
+);
+CREATE INDEX IF NOT EXISTS user_game_ratings_rank_idx ON user_game_ratings (game, rating DESC) WHERE games > 0;
+ALTER TABLE game_players ADD COLUMN IF NOT EXISTS game_rating_before int;
+ALTER TABLE game_players ADD COLUMN IF NOT EXISTS game_rating_after int;
+ALTER TABLE rating_penalties ADD COLUMN IF NOT EXISTS game text;
+CREATE TABLE IF NOT EXISTS one_off_changes (
+  name text PRIMARY KEY,
+  applied_at timestamptz NOT NULL DEFAULT now(),
+  detail text NOT NULL DEFAULT ''
+);
 `;
 
-const USER_COLS = `id, nickname, first_name, last_name, rating, games, wins, peak, avatar_version, created_at, (password_hash IS NOT NULL) AS has_password`;
+/**
+ * The +30 Elo for every registered player asked for on 2026-11-22 (GamesBack PR #40,
+ * never merged). Applied once, right after the per-game Elo is built: +30 Master Elo
+ * for every account and +30 in every game a player has played.
+ */
+const APPLY_ELO_BONUS_30 = true;
+
+/** Per-game Elo of the row's user, as {"joker": [rating, games, wins, peak], ...}. */
+const GAME_RATINGS_COL = `(SELECT json_object_agg(r.game, json_build_array(r.rating, r.games, r.wins, r.peak))
+   FROM user_game_ratings r WHERE r.user_id = users.id) AS game_ratings`;
+const USER_COLS = `users.id, users.nickname, users.first_name, users.last_name, users.rating, users.games, users.wins, users.peak,
+  users.avatar_version, users.created_at, (users.password_hash IS NOT NULL) AS has_password, ${GAME_RATINGS_COL}`;
+
+function parseGameRatings(v: unknown): Record<RatedGame, GameRating> {
+  const out = emptyRatings();
+  const o = (typeof v === "string" ? JSON.parse(v) : v) as Record<string, number[]> | null;
+  for (const g of RATED_GAMES) {
+    const a = o?.[g];
+    if (Array.isArray(a)) out[g] = { rating: Number(a[0]), games: Number(a[1]), wins: Number(a[2]), peak: Number(a[3]) };
+  }
+  return out;
+}
 
 function rowToUser(r: Record<string, unknown>): User {
   return {
@@ -510,6 +601,7 @@ function rowToUser(r: Record<string, unknown>): User {
     games: Number(r.games),
     wins: Number(r.wins),
     peak: Number(r.peak),
+    ratings: parseGameRatings(r.game_ratings),
     avatarVersion: Number(r.avatar_version),
     createdAt: new Date(r.created_at as string).toISOString(),
     hasPassword: Boolean(r.has_password),
@@ -531,6 +623,125 @@ export class PgStore implements Store {
 
   async init() {
     await this.pool.query(SCHEMA);
+    await this.rebuildGameRatingsOnce();
+  }
+
+  /**
+   * One-off (2026-12-01): build every player's per-game Elo by replaying all rated
+   * games and penalties, and fill in the per-game Elo of every past game. The Master
+   * Elo (users.rating) is left exactly as it is. Old values are copied to backup
+   * tables first. Recorded in one_off_changes so it runs once; if it fails, nothing
+   * is changed and it is tried again on the next start.
+   */
+  private async rebuildGameRatingsOnce() {
+    const name = "per_game_elo_2026_12_01";
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const mark = await client.query(`INSERT INTO one_off_changes (name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING name`, [name]);
+      if (mark.rowCount === 0) {
+        await client.query("ROLLBACK");
+        return;
+      }
+      await client.query(`LOCK TABLE users, games, game_players, rating_penalties, user_game_ratings IN EXCLUSIVE MODE`);
+      const gr = await client.query(
+        `SELECT g.id, g.room_code, g.mode, g.pairs, g.totals, g.finished_at,
+                json_agg(json_build_object('userId', gp.user_id, 'place', gp.place) ORDER BY gp.seat) AS seats
+         FROM games g JOIN game_players gp ON gp.game_id = g.id
+         GROUP BY g.id ORDER BY g.finished_at, g.id`,
+      );
+      const games: HistoryGame[] = gr.rows.map((r) => ({
+        id: String(r.id),
+        at: new Date(r.finished_at).getTime(),
+        roomCode: String(r.room_code),
+        mode: String(r.mode),
+        pairs: Boolean(r.pairs),
+        totals: (r.totals as unknown[]).map(Number),
+        seats: (r.seats as { userId: string | null; place: number }[]).map((x) => ({ userId: x.userId ? String(x.userId) : null, place: Number(x.place) })),
+      }));
+      const pr = await client.query(`SELECT user_id, amount, at, room_code, game FROM rating_penalties ORDER BY at, id`);
+      const penalties: HistoryPenalty[] = pr.rows.map((r) => ({
+        userId: String(r.user_id),
+        amount: Number(r.amount),
+        at: new Date(r.at).getTime(),
+        roomCode: String(r.room_code),
+        game: r.game === "joker" || r.game === "bura" || r.game === "backgammon" ? r.game : null,
+      }));
+      const rebuilt = rebuildGameRatings(games, penalties);
+
+      await client.query(`DROP TABLE IF EXISTS per_game_elo_2026_12_01_backup_ratings`);
+      await client.query(`CREATE TABLE per_game_elo_2026_12_01_backup_ratings AS SELECT *, now() AS backed_up_at FROM user_game_ratings`);
+      await client.query(`DROP TABLE IF EXISTS per_game_elo_2026_12_01_backup_users`);
+      await client.query(`CREATE TABLE per_game_elo_2026_12_01_backup_users AS SELECT id, nickname, rating, games, wins, peak, now() AS backed_up_at FROM users`);
+
+      // Keep only accounts that still exist.
+      const ids = new Set((await client.query(`SELECT id FROM users`)).rows.map((r) => String(r.id)));
+      await client.query(`DELETE FROM user_game_ratings`);
+      const rows: [string, string, number, number, number, number][] = [];
+      for (const [uid, m] of rebuilt.ratings) {
+        if (!ids.has(uid)) continue;
+        for (const g of RATED_GAMES) {
+          const r = m[g];
+          if (r) rows.push([uid, g, r.rating, r.games, r.wins, r.peak]);
+        }
+      }
+      for (let i = 0; i < rows.length; i += 500) {
+        const chunk = rows.slice(i, i + 500);
+        await client.query(
+          `INSERT INTO user_game_ratings (user_id, game, rating, games, wins, peak)
+           SELECT * FROM unnest($1::uuid[], $2::text[], $3::int[], $4::int[], $5::int[], $6::int[])`,
+          [0, 1, 2, 3, 4, 5].map((k) => chunk.map((r) => r[k])),
+        );
+      }
+      const gIds: string[] = [];
+      const seats: number[] = [];
+      const before: number[] = [];
+      const after: number[] = [];
+      for (const [gid, list] of rebuilt.seatChanges) {
+        list.forEach((c, seat) => {
+          if (!c) return;
+          gIds.push(gid);
+          seats.push(seat);
+          before.push(c.before);
+          after.push(c.after);
+        });
+      }
+      await client.query(
+        `UPDATE game_players gp SET game_rating_before = x.b, game_rating_after = x.a
+         FROM unnest($1::uuid[], $2::int[], $3::int[], $4::int[]) AS x(g, s, b, a)
+         WHERE gp.game_id = x.g AND gp.seat = x.s`,
+        [gIds, seats, before, after],
+      );
+      const bonus = APPLY_ELO_BONUS_30 ? await this.eloBonus30(client) : "";
+      const detail = `${bonus}${rows.length} ratings of ${rebuilt.ratings.size} players from ${games.length} games and ${penalties.length} penalties (${rebuilt.unplacedPenalties} not tied to a game)`;
+      await client.query(`UPDATE one_off_changes SET detail = $2 WHERE name = $1`, [name, detail]);
+      await client.query("COMMIT");
+      console.log(`one-off ${name}: ${detail}`);
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      console.error(`one-off ${name} failed`, e);
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Runs inside the per-game Elo one-off's transaction. Undo is in the comment below. */
+  private async eloBonus30(client: pg.PoolClient): Promise<string> {
+    // Undo:
+    //   UPDATE users u SET rating = u.rating - 30, peak = b.peak FROM elo_bonus_2026_11_22_backup b WHERE b.id = u.id;
+    //   UPDATE user_game_ratings r SET rating = r.rating - 30, peak = b.peak FROM elo_bonus_2026_11_22_backup_games b
+    //     WHERE b.user_id = r.user_id AND b.game = r.game;
+    const name = "elo_bonus_30_2026_11_22";
+    const mark = await client.query(`INSERT INTO one_off_changes (name) VALUES ($1) ON CONFLICT DO NOTHING RETURNING name`, [name]);
+    if (mark.rowCount === 0) return "";
+    await client.query(`DROP TABLE IF EXISTS elo_bonus_2026_11_22_backup`);
+    await client.query(`CREATE TABLE elo_bonus_2026_11_22_backup AS SELECT id, nickname, rating, peak, now() AS backed_up_at FROM users`);
+    await client.query(`DROP TABLE IF EXISTS elo_bonus_2026_11_22_backup_games`);
+    await client.query(`CREATE TABLE elo_bonus_2026_11_22_backup_games AS SELECT user_id, game, rating, peak, now() AS backed_up_at FROM user_game_ratings WHERE games > 0`);
+    const u = await client.query(`UPDATE users SET rating = rating + 30, peak = GREATEST(peak, rating + 30)`);
+    const g = await client.query(`UPDATE user_game_ratings SET rating = rating + 30, peak = GREATEST(peak, rating + 30) WHERE games > 0`);
+    await client.query(`UPDATE one_off_changes SET detail = $2 WHERE name = $1`, [name, `${u.rowCount} users, ${g.rowCount} game ratings +30`]);
+    return `+30 Elo for ${u.rowCount} users and ${g.rowCount} game ratings; `;
   }
 
   async register({ nickname, firstName, lastName, avatar, password }: { nickname: string; firstName: string; lastName: string; avatar: Avatar; password: string }) {
@@ -615,12 +826,19 @@ export class PgStore implements Store {
     return rows[0] ? { type: String(rows[0].avatar_type), data: rows[0].avatar as Buffer } : null;
   }
 
-  async leaderboard(limit: number) {
-    const { rows } = await this.pool.query(
-      `SELECT ${USER_COLS}, rank() OVER (ORDER BY rating DESC) AS rank
-       FROM users WHERE games > 0 ORDER BY rating DESC, created_at ASC LIMIT $1`,
-      [limit],
-    );
+  async leaderboard(limit: number, game?: RatedGame | null) {
+    const { rows } = game
+      ? await this.pool.query(
+          `SELECT ${USER_COLS}, rank() OVER (ORDER BY g.rating DESC) AS rank
+           FROM user_game_ratings g JOIN users ON users.id = g.user_id
+           WHERE g.game = $2 AND g.games > 0 ORDER BY g.rating DESC, users.created_at ASC LIMIT $1`,
+          [limit, game],
+        )
+      : await this.pool.query(
+          `SELECT ${USER_COLS}, rank() OVER (ORDER BY users.rating DESC) AS rank
+           FROM users WHERE users.games > 0 ORDER BY users.rating DESC, users.created_at ASC LIMIT $1`,
+          [limit],
+        );
     return rows.map((r) => ({ ...rowToUser(r), rank: Number(r.rank) }));
   }
 
@@ -628,6 +846,7 @@ export class PgStore implements Store {
     if (!UUID_RE.test(id)) return [];
     const { rows } = await this.pool.query(
       `SELECT g.id, g.finished_at, g.source, g.mode, g.pairs, gp.score, gp.place, gp.rating_before, gp.rating_after,
+              gp.game_rating_before, gp.game_rating_after,
               (SELECT json_agg(json_build_object('name', o.name, 'userId', o.user_id, 'score', o.score, 'place', o.place) ORDER BY o.seat)
                  FROM game_players o WHERE o.game_id = g.id) AS players
        FROM game_players gp JOIN games g ON g.id = gp.game_id
@@ -641,10 +860,13 @@ export class PgStore implements Store {
       source: String(r.source ?? "online"),
       mode: String(r.mode),
       pairs: Boolean(r.pairs),
+      game: ratedGameOf(String(r.mode)),
       score: Number(r.score),
       place: Number(r.place),
       ratingBefore: Number(r.rating_before),
       ratingAfter: Number(r.rating_after),
+      gameRatingBefore: r.game_rating_before === null ? null : Number(r.game_rating_before),
+      gameRatingAfter: r.game_rating_after === null ? null : Number(r.game_rating_after),
       players: r.players ?? [],
     }));
   }
@@ -654,7 +876,8 @@ export class PgStore implements Store {
     const g = await this.pool.query(`SELECT id, finished_at, source, mode, khishti, pairs, pulkas FROM games WHERE id = $1`, [id]);
     if (!g.rows[0]) return null;
     const p = await this.pool.query(
-      `SELECT gp.seat, gp.name, gp.user_id, gp.score, gp.place, gp.rating_before, gp.rating_after, u.avatar_version
+      `SELECT gp.seat, gp.name, gp.user_id, gp.score, gp.place, gp.rating_before, gp.rating_after,
+              gp.game_rating_before, gp.game_rating_after, u.avatar_version
        FROM game_players gp LEFT JOIN users u ON u.id = gp.user_id WHERE gp.game_id = $1 ORDER BY gp.seat`,
       [id],
     );
@@ -664,6 +887,7 @@ export class PgStore implements Store {
       finishedAt: new Date(r.finished_at).toISOString(),
       source: String(r.source ?? "online"),
       mode: String(r.mode),
+      game: ratedGameOf(String(r.mode)),
       khishti: Number(r.khishti),
       pairs: Boolean(r.pairs),
       pulkas: r.pulkas ?? [],
@@ -677,6 +901,8 @@ export class PgStore implements Store {
         place: Number(x.place),
         ratingBefore: x.rating_before === null ? null : Number(x.rating_before),
         ratingAfter: x.rating_after === null ? null : Number(x.rating_after),
+        gameRatingBefore: x.game_rating_before === null ? null : Number(x.game_rating_before),
+        gameRatingAfter: x.game_rating_after === null ? null : Number(x.game_rating_after),
       })),
     };
   }
@@ -734,14 +960,34 @@ export class PgStore implements Store {
     return rows.map((r) => r.data as OfflineSheet);
   }
 
-  async penalize(userId: string, amount: number, reason: string, roomCode: string) {
+  async penalize(userId: string, amount: number, reason: string, roomCode: string, game: RatedGame | null) {
     if (!UUID_RE.test(userId)) return null;
-    const { rows } = await this.pool.query(
-      `WITH p AS (INSERT INTO rating_penalties (user_id, amount, reason, room_code) VALUES ($1, $2, $3, $4))
-       UPDATE users SET rating = rating - $2 WHERE id = $1 RETURNING rating`,
-      [userId, amount, reason, roomCode],
-    );
-    return rows[0] ? Number(rows[0].rating) : null;
+    const client = await this.pool.connect();
+    try {
+      await client.query("BEGIN");
+      const { rows } = await client.query(`UPDATE users SET rating = rating - $2 WHERE id = $1 RETURNING rating`, [userId, amount]);
+      if (!rows[0]) {
+        await client.query("ROLLBACK");
+        return null;
+      }
+      await client.query(`INSERT INTO rating_penalties (user_id, amount, reason, room_code, game) VALUES ($1, $2, $3, $4, $5)`, [userId, amount, reason, roomCode, game]);
+      let gameRating: number | null = null;
+      if (game) {
+        const g = await client.query(
+          `INSERT INTO user_game_ratings (user_id, game, rating) VALUES ($1, $2, $3)
+           ON CONFLICT (user_id, game) DO UPDATE SET rating = user_game_ratings.rating - $4 RETURNING rating`,
+          [userId, game, START_RATING - amount, amount],
+        );
+        gameRating = Number(g.rows[0].rating);
+      }
+      await client.query("COMMIT");
+      return { rating: Number(rows[0].rating), gameRating };
+    } catch (e) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw e;
+    } finally {
+      client.release();
+    }
   }
 
   async rateGame(game: FinishedGame) {
@@ -749,8 +995,16 @@ export class PgStore implements Store {
     try {
       await client.query("BEGIN");
       const ids = [...new Set(game.userIds.filter((x): x is string => !!x))];
-      const { rows } = await client.query(`SELECT ${USER_COLS} FROM users WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE`, [ids]);
+      const key = ratedGameOf(game.mode);
+      const { rows } = await client.query(`SELECT ${USER_COLS} FROM users WHERE users.id = ANY($1::uuid[]) ORDER BY users.id FOR UPDATE OF users`, [ids]);
       const users = new Map(rows.map((r) => [String(r.id), rowToUser(r)]));
+      // Read the game's Elo again now that the players are locked.
+      const gr = await client.query(`SELECT user_id, rating, games, wins, peak FROM user_game_ratings WHERE user_id = ANY($1::uuid[]) AND game = $2`, [ids, key]);
+      for (const u of users.values()) u.ratings[key] = freshRating();
+      for (const r of gr.rows) {
+        const u = users.get(String(r.user_id));
+        if (u) u.ratings[key] = { rating: Number(r.rating), games: Number(r.games), wins: Number(r.wins), peak: Number(r.peak) };
+      }
       const changes = computeChanges(game, users);
       const pl = places(game.totals, game.pairs);
       const g = await client.query(
@@ -761,15 +1015,24 @@ export class PgStore implements Store {
         const c = changes[i];
         const uid = game.userIds[i] && users.has(game.userIds[i]!) ? game.userIds[i] : null;
         await client.query(
-          `INSERT INTO game_players (game_id, seat, user_id, name, score, place, rating_before, rating_after)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-          [g.rows[0].id, i, uid, game.names[i] ?? "", game.totals[i], pl[i], c?.before ?? null, c?.after ?? null],
+          `INSERT INTO game_players (game_id, seat, user_id, name, score, place, rating_before, rating_after, game_rating_before, game_rating_after)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+          [g.rows[0].id, i, uid, game.names[i] ?? "", game.totals[i], pl[i], c?.before ?? null, c?.after ?? null, c?.game?.before ?? null, c?.game?.after ?? null],
         );
         if (uid && c) {
+          const won = pl[i] === 1 ? 1 : 0;
           await client.query(
             `UPDATE users SET rating = $2, games = games + 1, wins = wins + $3, peak = GREATEST(peak, $2) WHERE id = $1`,
-            [uid, c.after, pl[i] === 1 ? 1 : 0],
+            [uid, c.after, won],
           );
+          if (c.game) {
+            await client.query(
+              `INSERT INTO user_game_ratings (user_id, game, rating, games, wins, peak) VALUES ($1, $2, $3, 1, $4, GREATEST($3, ${START_RATING}))
+               ON CONFLICT (user_id, game) DO UPDATE SET rating = $3, games = user_game_ratings.games + 1,
+                 wins = user_game_ratings.wins + $4, peak = GREATEST(user_game_ratings.peak, $3)`,
+              [uid, c.game.key, c.game.after, won],
+            );
+          }
         }
       }
       await client.query("COMMIT");

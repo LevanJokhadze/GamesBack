@@ -58,8 +58,11 @@ function suite(name: string, make: () => Store) {
 
       // Rating penalty for leaving a match.
       const before = (await s.userById(a.user.id))!.rating;
-      expect(await s.penalize(a.user.id, 5, "afk", "ABCDE")).toBe(before - 5);
+      const jokerBefore = (await s.userById(a.user.id))!.ratings.joker.rating;
+      expect(await s.penalize(a.user.id, 5, "afk", "ABCDE", "joker")).toEqual({ rating: before - 5, gameRating: jokerBefore - 5 });
       expect((await s.userById(a.user.id))!.rating).toBe(before - 5);
+      expect((await s.userById(a.user.id))!.ratings).toMatchObject({ joker: { rating: jokerBefore - 5 }, bura: { rating: 1500 } });
+      expect(await s.penalize(a.user.id, 5, "afk", "ABCDE", null)).toEqual({ rating: before - 10, gameRating: null });
 
       const up = await s.updateProfile(a.user.id, { firstName: "Levani", nickname: "levani" + run, avatar: parseAvatar(PNG), password: "secret123" });
       expect(up.firstName).toBe("Levani");
@@ -87,6 +90,45 @@ function suite(name: string, make: () => Store) {
       expect(m.players.map((p) => p.place)).toEqual([1, 2, 1, 2]);
       expect((await s.userById(a.user.id))!.wins).toBe(1);
       expect((await s.recentGames(a.user.id, 1))[0]).toMatchObject({ pairs: true, place: 1, score: -100 });
+    });
+
+    it("keeps a separate Elo per game next to the Master Elo", async () => {
+      const s = make();
+      await s.init();
+      const tag = Math.random().toString(36).slice(2, 8);
+      const a = await s.register({ nickname: "ga_" + tag, firstName: "A", lastName: "A", avatar: parseAvatar(PNG), password: "secret123" });
+      const b = await s.register({ nickname: "gb_" + tag, firstName: "B", lastName: "B", avatar: parseAvatar(PNG), password: "secret123" });
+      // a beats b at backgammon twice: both Elos move.
+      for (let i = 0; i < 2; i++) {
+        await s.rateGame({ code: "BG" + tag, mode: "backgammon", khishti: 0, pairs: false, userIds: [a.user.id, b.user.id], names: ["a", "b"], totals: [5, 2], pulkas: [] });
+      }
+      // b wins a Joker game against bots.
+      const j = await s.rateGame({
+        code: "JK" + tag, mode: "standard", khishti: -200, pairs: false,
+        userIds: [b.user.id, null, null, null], names: ["b", "x", "y", "z"], totals: [900, 100, 50, 0], pulkas: [],
+      });
+      expect(j.changes[0]!.game).toMatchObject({ key: "joker", before: 1500 });
+      const ua = (await s.userById(a.user.id))!;
+      const ub = (await s.userById(b.user.id))!;
+      expect(ua.games).toBe(2);
+      expect(ua.ratings.backgammon.games).toBe(2);
+      expect(ua.ratings.backgammon.rating).toBeGreaterThan(1500);
+      expect(ua.ratings.joker).toEqual({ rating: 1500, games: 0, wins: 0, peak: 1500 });
+      expect(ub.ratings.backgammon.rating).toBeLessThan(1500);
+      expect(ub.ratings.joker.rating).toBeGreaterThan(1500);
+      expect(ub.ratings.joker.wins).toBe(1);
+      expect(ub.games).toBe(3);
+      // The Master Elo moved with all three games.
+      expect(ub.rating).toBe(1500 + (await s.recentGames(b.user.id, 5)).reduce((t, g) => t + g.ratingAfter - g.ratingBefore, 0));
+
+      const bg = await s.leaderboard(1000, "backgammon");
+      expect(bg.findIndex((u) => u.id === a.user.id)).toBeLessThan(bg.findIndex((u) => u.id === b.user.id));
+      const jk = await s.leaderboard(1000, "joker");
+      expect(jk.some((u) => u.id === b.user.id)).toBe(true);
+      expect(jk.some((u) => u.id === a.user.id)).toBe(false);
+      const games = await s.recentGames(a.user.id, 5);
+      expect(games[0]).toMatchObject({ game: "backgammon" });
+      expect(games[0].gameRatingAfter).toBe(ua.ratings.backgammon.rating);
     });
   });
 }
