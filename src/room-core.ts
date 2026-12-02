@@ -134,6 +134,8 @@ export interface UserInfo {
   name: string;
   avatarUrl: string | null;
   rating: number;
+  /** Disqualified accounts may not join a table until this time. */
+  disqualifiedUntil?: string | null;
 }
 
 export interface FinishedGame {
@@ -510,6 +512,10 @@ export class RoomCore {
       const user = msg.token ? await this.host.resolveUser(String(msg.token).slice(0, 128)) : null;
       if (!user) {
         ws.send(JSON.stringify({ t: "error", code: "auth", message: "Please register first" }));
+        return;
+      }
+      if (user.disqualifiedUntil && Date.parse(user.disqualifiedUntil) > Date.now()) {
+        ws.send(JSON.stringify({ t: "error", code: "disqualified", message: "You are disqualified", until: user.disqualifiedUntil }));
         return;
       }
       playerId = `u_${user.id}`;

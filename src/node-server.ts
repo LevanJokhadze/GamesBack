@@ -10,6 +10,7 @@ import { Conn, RoomCore, UserInfo, parseGame } from "./room-core";
 import { InputError, User, makeStore, parseAvatar } from "./store";
 import { Conflict, Forbidden, NotFound, Sheets } from "./offline";
 import { RuleError } from "./engine/game";
+import { isDisqualified, unlockPhraseOk } from "./disqualify";
 
 const PORT = Number(process.env.PORT ?? 8787);
 const ALLOWED = (process.env.ALLOWED_ORIGINS ?? "*").split(",").map((s) => s.trim()).filter(Boolean);
@@ -34,7 +35,12 @@ function avatarUrl(u: User): string {
 }
 
 function userInfo(u: User): UserInfo {
-  return { id: u.id, name: u.nickname, avatarUrl: avatarUrl(u), rating: u.rating };
+  return { id: u.id, name: u.nickname, avatarUrl: avatarUrl(u), rating: u.rating, disqualifiedUntil: u.disqualifiedUntil ?? null };
+}
+
+/** The signed-in player's own profile (adds what only they should see). */
+function meJson(u: User) {
+  return { ...publicUser(u), hasPassword: u.hasPassword, disqualifiedUntil: isDisqualified(u.disqualifiedUntil) ? u.disqualifiedUntil : null };
 }
 
 function publicUser(u: User) {
@@ -216,7 +222,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
       avatar: parseAvatar(body.avatar),
       password: String(body.password ?? ""),
     });
-    return send(req, res, 201, { token, user: { ...publicUser(user), hasPassword: user.hasPassword } });
+    return send(req, res, 201, { token, user: meJson(user) });
   }
   if (url.pathname === "/api/login" && req.method === "POST") {
     if (!originOk(req.headers.origin)) return send(req, res, 403, { error: "origin not allowed" });
@@ -225,7 +231,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const body = await readJson(req, 4096);
     try {
       const { token, user } = await store.login(String(body.nickname ?? ""), String(body.password ?? ""));
-      return send(req, res, 200, { token, user: { ...publicUser(user), hasPassword: user.hasPassword } });
+      return send(req, res, 200, { token, user: meJson(user) });
     } catch (e) {
       if (e instanceof InputError) loginFailed(ip);
       throw e;
@@ -235,6 +241,21 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
     const m = (req.headers.authorization ?? "").match(/^Bearer (\S{20,128})$/);
     if (m) await store.logout(m[1]);
     return send(req, res, 200, { ok: true });
+  }
+  if (url.pathname === "/api/me/unlock" && req.method === "POST") {
+    if (!originOk(req.headers.origin)) return send(req, res, 403, { error: "origin not allowed" });
+    const me = await authUser(req);
+    if (!me) return send(req, res, 401, { error: "not registered" });
+    const ip = clientIp(req);
+    if (!loginAllowed(ip)) return send(req, res, 429, { error: "Too many attempts. Try again in a few minutes." });
+    const body = await readJson(req, 4096);
+    if (!unlockPhraseOk(body.phrase)) {
+      loginFailed(ip);
+      return send(req, res, 400, { error: "wrong" });
+    }
+    const user = (await store.clearDisqualification(me.id)) ?? me;
+    console.log(`disqualification lifted by unlock phrase: ${me.id} ${me.nickname}`);
+    return send(req, res, 200, { user: meJson(user) });
   }
   if (url.pathname === "/api/me") {
     const me = await authUser(req);
@@ -249,9 +270,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
         avatar: body.avatar ? parseAvatar(body.avatar) : undefined,
         password: body.password ? String(body.password) : undefined,
       });
-      return send(req, res, 200, { user: { ...publicUser(updated), hasPassword: updated.hasPassword } });
+      return send(req, res, 200, { user: meJson(updated) });
     }
-    return send(req, res, 200, { user: { ...publicUser(me), hasPassword: me.hasPassword } });
+    return send(req, res, 200, { user: meJson(me) });
   }
   if (url.pathname === "/api/leaderboard") {
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 100) || 100));
@@ -306,6 +327,7 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 async function handleSheets(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
   const me = await authUser(req);
   if (!me) return send(req, res, 401, { error: "not registered" });
+  if (req.method !== "GET" && isDisqualified(me.disqualifiedUntil)) return send(req, res, 403, { error: "You are disqualified" });
   if (req.method !== "GET" && !originOk(req.headers.origin)) return send(req, res, 403, { error: "origin not allowed" });
   if (url.pathname === "/api/sheets") {
     if (req.method === "GET") return send(req, res, 200, { sheets: await sheets.list(me) });

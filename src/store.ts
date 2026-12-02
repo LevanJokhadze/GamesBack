@@ -8,6 +8,7 @@ import { BOT_RATING, START_RATING, eloDeltas } from "./engine/elo";
 import { rankingScores } from "./engine/game";
 import type { FinishedGame, RatingChange } from "./room-core";
 import type { OfflineSheet } from "./offline";
+import { looksLikeKilla } from "./disqualify";
 
 export interface User {
   id: string;
@@ -22,6 +23,8 @@ export interface User {
   createdAt: string;
   /** Can log in with nickname + password on any device. */
   hasPassword: boolean;
+  /** ISO time until which this account may not play (null = free). */
+  disqualifiedUntil?: string | null;
 }
 
 export interface Avatar {
@@ -111,6 +114,10 @@ export interface Store {
   sheetPut(sheet: OfflineSheet, expectVersion: number | null): Promise<boolean>;
   /** Sheets a player is at, newest first. */
   sheetList(userId: string, limit: number): Promise<OfflineSheet[]>;
+  /** Blocks these accounts from playing until `until`; returns how many were changed. */
+  disqualify(ids: string[], until: Date): Promise<number>;
+  /** Lifts a disqualification (unlock phrase typed). */
+  clearDisqualification(id: string): Promise<User | null>;
 }
 
 /** Search text: trimmed, at most 30 characters. */
@@ -303,6 +310,25 @@ export class MemoryStore implements Store {
     this.sessions.delete(hashToken(token));
   }
 
+  async disqualify(ids: string[], until: Date) {
+    let n = 0;
+    for (const id of ids) {
+      const u = this.users.get(id);
+      if (u) {
+        u.disqualifiedUntil = until.toISOString();
+        n++;
+      }
+    }
+    return n;
+  }
+
+  async clearDisqualification(id: string) {
+    const u = this.users.get(id);
+    if (!u) return null;
+    u.disqualifiedUntil = null;
+    return this.pub(u);
+  }
+
   async userByToken(token: string) {
     const h = hashToken(token);
     const sid = this.sessions.get(h);
@@ -447,6 +473,11 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS users_nickname_idx ON users (lower(nickname));
 ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS disqualified_until timestamptz;
+CREATE TABLE IF NOT EXISTS one_off_changes (
+  key text PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now()
+);
 CREATE TABLE IF NOT EXISTS sessions (
   token_hash text PRIMARY KEY,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -498,7 +529,7 @@ CREATE TABLE IF NOT EXISTS offline_sheets (
 CREATE INDEX IF NOT EXISTS offline_sheets_players_idx ON offline_sheets USING gin (players);
 `;
 
-const USER_COLS = `id, nickname, first_name, last_name, rating, games, wins, peak, avatar_version, created_at, (password_hash IS NOT NULL) AS has_password`;
+const USER_COLS = `id, nickname, first_name, last_name, rating, games, wins, peak, avatar_version, created_at, (password_hash IS NOT NULL) AS has_password, disqualified_until`;
 
 function rowToUser(r: Record<string, unknown>): User {
   return {
@@ -513,6 +544,7 @@ function rowToUser(r: Record<string, unknown>): User {
     avatarVersion: Number(r.avatar_version),
     createdAt: new Date(r.created_at as string).toISOString(),
     hasPassword: Boolean(r.has_password),
+    disqualifiedUntil: r.disqualified_until ? new Date(r.disqualified_until as string).toISOString() : null,
   };
 }
 
@@ -531,6 +563,34 @@ export class PgStore implements Store {
 
   async init() {
     await this.pool.query(SCHEMA);
+    await this.logKillaLookalikes();
+  }
+
+  /** Lists accounts whose names look like "Killa" in the deploy log (for picking who to disqualify). */
+  private async logKillaLookalikes() {
+    try {
+      const { rows } = await this.pool.query(`SELECT id, nickname, first_name, last_name, games, created_at, disqualified_until FROM users`);
+      const hits = rows.filter((r) => looksLikeKilla(String(r.nickname), String(r.first_name), String(r.last_name)));
+      console.log(`killa lookalikes: ${hits.length} of ${rows.length} users`);
+      for (const r of hits.slice(0, 60)) {
+        console.log(`killa lookalike: ${r.id} nick=${JSON.stringify(r.nickname)} name=${JSON.stringify(`${r.first_name} ${r.last_name}`)} games=${r.games} since=${new Date(r.created_at).toISOString().slice(0, 10)} dq=${r.disqualified_until ? new Date(r.disqualified_until).toISOString() : "-"}`);
+      }
+    } catch (e) {
+      console.error("killa lookalikes failed", e);
+    }
+  }
+
+  async disqualify(ids: string[], until: Date) {
+    const ok = ids.filter((id) => UUID_RE.test(id));
+    if (!ok.length) return 0;
+    const r = await this.pool.query(`UPDATE users SET disqualified_until = $2 WHERE id = ANY($1::uuid[])`, [ok, until]);
+    return r.rowCount ?? 0;
+  }
+
+  async clearDisqualification(id: string) {
+    if (!UUID_RE.test(id)) return null;
+    const { rows } = await this.pool.query(`UPDATE users SET disqualified_until = NULL WHERE id = $1 RETURNING ${USER_COLS}`, [id]);
+    return rows[0] ? rowToUser(rows[0]) : null;
   }
 
   async register({ nickname, firstName, lastName, avatar, password }: { nickname: string; firstName: string; lastName: string; avatar: Avatar; password: string }) {
