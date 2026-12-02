@@ -243,6 +243,8 @@ const BOT_NAMES = ["Bot Nino", "Bot Gio", "Bot Tamo", "Bot Luka", "Bot Ana", "Bo
 const envDelay = Number((globalThis as { process?: { env?: Record<string, string> } }).process?.env?.BOT_DELAY_MS);
 const BOT_DELAY = envDelay >= 0 ? envDelay : 750;
 const AFTER_TRICK_DELAY = envDelay >= 0 ? envDelay : 1600;
+/** Joker: the finished trick stays on the table this long before the next card (the site holds it as long). */
+const JOKER_AFTER_TRICK_DELAY = envDelay >= 0 ? envDelay : 3000;
 // Time to play, then one warning minute, then a bot plays (-5) and the player has 2 minutes to
 // come back before they are removed from the match (-25 more, 30 in all).
 const envTurn = Number((globalThis as { process?: { env?: Record<string, string> } }).process?.env?.TURN_MS);
@@ -873,7 +875,7 @@ export class RoomCore {
     const justFinishedTrick = isBuraGame(g)
       ? g.trick === null && g.lastTrick !== null && !g.raise
       : g.phase === "playing" && g.trick.length === 0 && g.lastTrick !== null;
-    const extra = justFinishedTrick ? AFTER_TRICK_DELAY : 0;
+    const extra = justFinishedTrick ? (isBuraGame(g) ? AFTER_TRICK_DELAY : JOKER_AFTER_TRICK_DELAY) : 0;
     if (!isBuraGame(g) && autoLastCard(g)) return Date.now() + BOT_DELAY + extra;
     if (!seat || seat.playerId === null || seat.afkKickAt) return Date.now() + BOT_DELAY + extra;
     return Date.now() + TURN_MS + extra;
