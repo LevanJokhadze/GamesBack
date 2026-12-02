@@ -564,6 +564,19 @@ export class PgStore implements Store {
   async init() {
     await this.pool.query(SCHEMA);
     await this.logKillaLookalikes();
+    await this.runOneOffs();
+  }
+
+  /** One-time data changes, each applied once (recorded in one_off_changes). */
+  private async runOneOffs() {
+    // 2026-12-02: the owner disqualified "Killa" (both of her accounts) for 2 days.
+    const key = "disqualify_killa_2026_12_02";
+    const ids = ["47e2feb7-4bba-42c7-b614-607c124ffba3", "e9a8ee22-788d-4baa-a2bb-602b972e824c"];
+    const done = await this.pool.query(`INSERT INTO one_off_changes (key) VALUES ($1) ON CONFLICT DO NOTHING`, [key]);
+    if (!done.rowCount) return;
+    const until = new Date(Date.now() + 2 * 86400_000);
+    const n = await this.disqualify(ids, until);
+    console.log(`one-off ${key}: ${n} users until ${until.toISOString()}`);
   }
 
   /** Lists accounts whose names look like "Killa" in the deploy log (for picking who to disqualify). */
