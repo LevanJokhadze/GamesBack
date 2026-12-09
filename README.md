@@ -105,15 +105,17 @@ Chosen with the project owner: a cash table with play chips, never rated.
 
 Code in `src/mafia/`. The server runs every phase on a clock and tells clients who may talk.
 
-- Roles: the Don + 1 mafia (6-8 players), + 2 mafia (9-11), + 3 mafia (12); one detective, one doctor, the rest civilians.
-- Night 1: cards only (the mafia see each other). Day 1: one minute each, in seat order. Every later day the next player opens the table.
-- Night: mafia pick a victim (partners see each other's pick live; the Don's pick wins; nobody picks = no kill), then the detective (sees "mafia" / "not mafia"; the Don counts as mafia), the doctor (never the same player twice, self included) and the Don (looks for the detective). A dead or bot role's turn still takes a few random seconds so nobody can tell.
-- Day 2+: dawn news, the victim's 30 s last words, from day 3 a minute of open talk, then one minute each; after their speech each player may name one candidate (or none).
-- One candidate: everyone is asked once more (15 s); if nobody adds one, the candidate is out. Several: one minute of defence each in the order named, then a 20 s vote (no vote = abstain). A tie: 30 s more each and a second vote; a second tie means nobody leaves. The player voted out gets 30 s of last words.
-- Talking: only the speaker (or everyone in the open talk) is relayed. Talking out of turn = a foul and 15 s of open mic; the 4th foul removes the player at once (no last words). No fouls at night. Dead players only watch. Text chat is closed during the game.
-- The town wins when every mafia member is out; the mafia win when they are as many as the rest. Roles are shown to everyone at the end. Not rated.
+Rules follow the Georgian YouTube Mafia show (season 6, episode 3) the owner picked.
+
+- Roles: the Don + 1 mafia (6-8 players), + 2 mafia (9-11), + 3 mafia (12); from 10 players a maniac (plays alone); one detective, one doctor, the rest civilians. 11 players = the show's table: Don, 2 mafia, maniac, detective, doctor, 5 civilians.
+- Night 1: cards only (the mafia see each other). Day 1: one minute each, in seat order, no candidates. Every later day the next player opens the table.
+- Night, in the show's order: the mafia pick a victim (partners see each other's pick live; the Don's pick wins; nobody picks = no kill), the Don looks for the detective, the maniac picks his own victim (he sleeps through the first night, the one after day 1), the detective (sees "mafia" / "not mafia"; the Don counts as mafia, the maniac doesn't), then the doctor (never the same player twice, self included; one heal saves from both killers). Two players can die in one night. A dead or bot role's turn still takes a few random seconds so nobody can tell.
+- Day 2+: dawn news, 30 s last words for each night victim, then one minute each (no open talk); during or right after their speech each player may name one candidate (or none).
+- One candidate: everyone is asked once more (15 s); if nobody adds one, the candidate is out. Several: 30 s of defence each in the order named, then a 20 s vote; a player who doesn't vote gives the vote to the last candidate (as in the show). A tie: 30 s more each and a second vote; a second tie asks "should all of them leave?", and they all leave if more than half of the living players say yes (no answer = no). Everyone voted out gets 30 s of last words.
+- Talking: only the speaker is relayed. Talking out of turn = a foul and 15 s of open mic; the 4th foul removes the player at once (no last words). No fouls at night. Dead players only watch. Text chat is closed during the game.
+- The town wins when the mafia and the maniac are all out; the maniac wins when only he and one other player are left; the mafia win when the maniac is out and they are as many as the rest. Roles are shown to everyone at the end. Not rated.
 - Bots fill empty seats (they skip speeches, name and vote at random, and act at night).
-- Messages: `{ t: "mafia", action: { t: "finish" } | { t: "nominate", seat | null } | { t: "vote", seat } | { t: "pick", seat } | { t: "lock" } | { t: "check", seat } | { t: "heal", seat } | { t: "foul" } }`; lobby `config.seats` = 6-12.
+- Messages: `{ t: "mafia", action: { t: "finish" } | { t: "nominate", seat | null } | { t: "vote", seat } | { t: "pick", seat } | { t: "lock" } | { t: "check", seat } | { t: "heal", seat } | { t: "evict", yes } | { t: "foul" } }` (the maniac uses `pick` on his turn); lobby `config.seats` = 6-12.
 - Voice: audio through the server (`pcm`) and talk lights are dropped for anyone who may not talk. Direct WebRTC audio is muted by the client.
 
 ## Rating (Elo)

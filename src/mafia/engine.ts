@@ -20,7 +20,8 @@
 import { rng } from "../engine/cards";
 import { RuleError } from "../engine/game";
 
-export type MafiaRole = "don" | "mafia" | "detective" | "doctor" | "civilian";
+export type MafiaRole = "don" | "mafia" | "maniac" | "detective" | "doctor" | "civilian";
+export type MafiaWinner = "town" | "mafia" | "maniac";
 
 export type MafiaPhase =
   | "intro"
@@ -32,7 +33,9 @@ export type MafiaPhase =
   | "reask"
   | "defense"
   | "vote"
+  | "evict"
   | "nightMafia"
+  | "nightManiac"
   | "nightDetective"
   | "nightDoctor"
   | "nightDon"
@@ -46,7 +49,9 @@ export type MafiaAction =
   | { t: "lock" }
   | { t: "check"; seat: number }
   | { t: "heal"; seat: number }
-  | { t: "foul" };
+  | { t: "foul" }
+  /** evict: should all the players tied twice leave the game? */
+  | { t: "evict"; yes: boolean };
 
 /** Something everyone sees in the game log. */
 export interface MafiaEvent {
@@ -59,6 +64,7 @@ export interface MafiaEvent {
     | "votes" // a vote's result; `votes` = votes per candidate
     | "tie"
     | "noElimination"
+    | "evictVote" // the "all leave?" question; `yes` of `need`
     | "eliminated" // voted out (or the only candidate)
     | "foul"
     | "foulOut" // fourth foul
@@ -67,7 +73,9 @@ export interface MafiaEvent {
   by?: number;
   votes?: { seat: number; n: number }[];
   fouls?: number;
-  winner?: "town" | "mafia";
+  winner?: MafiaWinner;
+  yes?: number;
+  need?: number;
 }
 
 /** A night check, seen only by the player who made it. */
@@ -89,6 +97,7 @@ export interface MafiaDurations {
   defense: number;
   tieDefense: number;
   vote: number;
+  evict: number;
   nightMafia: number;
   nightRole: number;
   /** How long a night turn lasts when its player is dead or a bot (random up to twice this). */
@@ -107,9 +116,10 @@ export const MAFIA_DURATIONS: MafiaDurations = {
   speech: 60_000,
   nominate: 15_000,
   reask: 15_000,
-  defense: 60_000,
+  defense: 30_000,
   tieDefense: 30_000,
   vote: 20_000,
+  evict: 15_000,
   nightMafia: 30_000,
   nightRole: 20_000,
   nightIdle: 4_000,
@@ -153,22 +163,26 @@ export interface MafiaState {
   votes: (number | null)[];
   /** Second vote after a tie. */
   tieRound: boolean;
+  /** evict: each seat's answer to "should all of them leave?" */
+  evictYes: boolean[];
   /** Night: the mafia's current picks (seen by the mafia) and who locked in. */
   mafiaPicks: (number | null)[];
   mafiaLocked: boolean[];
   /** Night: the victim chosen by the mafia and the player healed. */
   target: number | null;
+  /** Night: the maniac's victim. */
+  maniacTarget: number | null;
   healed: number | null;
   /** Everyone the doctor ever healed (nobody can be healed twice). */
   healHistory: number[];
   detectiveChecks: MafiaCheck[];
   donChecks: MafiaCheck[];
-  /** The night role's choice this turn (detective, doctor, Don), once made. */
+  /** The night role's choice this turn (Don, maniac, detective, doctor), once made. */
   nightPick: number | null;
   /** After the last words: start the day or fall into night. */
   then: "day" | "night";
   log: MafiaEvent[];
-  winner: "town" | "mafia" | null;
+  winner: MafiaWinner | null;
   seed: number;
   rngN: number;
   dur: MafiaDurations;
@@ -177,10 +191,11 @@ export interface MafiaState {
 const MAFIA_TEAM: MafiaRole[] = ["don", "mafia"];
 export const isMafiaRole = (r: MafiaRole) => MAFIA_TEAM.includes(r);
 
-/** Roles at a table of n: the Don and 1-3 mafia, a detective, a doctor, the rest civilians. */
+/** Roles at a table of n: the Don and 1-3 mafia, from 10 players a maniac, a detective, a doctor,
+ * the rest civilians. 11 players (as in the video): Don, 2 mafia, maniac, detective, doctor, 5 civilians. */
 export function mafiaRoles(n: number): MafiaRole[] {
   const mafia = n >= 12 ? 3 : n >= 9 ? 2 : 1;
-  const roles: MafiaRole[] = ["don", ...Array<MafiaRole>(mafia).fill("mafia"), "detective", "doctor"];
+  const roles: MafiaRole[] = ["don", ...Array<MafiaRole>(mafia).fill("mafia"), ...(n >= 10 ? (["maniac"] as MafiaRole[]) : []), "detective", "doctor"];
   while (roles.length < n) roles.push("civilian");
   return roles;
 }
@@ -218,9 +233,11 @@ export function newMafia(opts: { seats: number; bots: boolean[]; now?: number; d
     answered: Array(n).fill(false),
     votes: Array(n).fill(null),
     tieRound: false,
+    evictYes: Array(n).fill(false),
     mafiaPicks: Array(n).fill(null),
     mafiaLocked: Array(n).fill(false),
     target: null,
+    maniacTarget: null,
     healed: null,
     healHistory: [],
     detectiveChecks: [],
@@ -269,11 +286,15 @@ function dayOrder(s: MafiaState): number[] {
   return out;
 }
 
-/** Ends the game if a side has won; returns true when it is over. */
+/** Ends the game if a side has won; returns true when it is over.
+ * Town: the mafia and the maniac are gone. Maniac: alive with at most one other player.
+ * Mafia: the maniac is gone and the mafia are as many as the rest. */
 function checkWin(s: MafiaState): boolean {
+  const alive = aliveSeats(s).length;
   const m = aliveMafia(s).length;
-  const town = aliveSeats(s).length - m;
-  const winner = m === 0 ? "town" : m >= town ? "mafia" : null;
+  const maniac = aliveSeats(s).some((i) => s.roles[i] === "maniac");
+  const winner: MafiaWinner | null =
+    m === 0 && !maniac ? "town" : maniac && alive <= 2 ? "maniac" : !maniac && m >= alive - m ? "mafia" : null;
   if (!winner) return false;
   s.winner = winner;
   s.log.push({ day: s.day, kind: "win", winner });
@@ -295,7 +316,8 @@ export function mafiaCanTalk(s: MafiaState, seat: number, now = Date.now()): boo
   return s.talkUntil[seat] > now;
 }
 
-export const isNight = (p: MafiaPhase) => p === "intro" || p === "nightMafia" || p === "nightDetective" || p === "nightDoctor" || p === "nightDon";
+export const isNight = (p: MafiaPhase) =>
+  p === "intro" || p === "nightMafia" || p === "nightDon" || p === "nightManiac" || p === "nightDetective" || p === "nightDoctor";
 
 // ---------- Phase changes ----------
 
@@ -304,12 +326,6 @@ function startDay(s: MafiaState, now: number): void {
   s.nominators = [];
   s.decided = Array(s.n).fill(false);
   s.tieRound = false;
-  if (s.day >= 3) {
-    s.speaker = -1;
-    s.queue = [];
-    enter(s, "discussion", now, s.dur.discussion);
-    return;
-  }
   startSpeeches(s, now);
 }
 
@@ -395,6 +411,9 @@ function startVote(s: MafiaState, now: number): void {
 }
 
 function tally(s: MafiaState, now: number): void {
+  // As at the table: a player who doesn't raise a hand gives the vote to the last candidate.
+  const last = s.nominees[s.nominees.length - 1];
+  for (const i of aliveSeats(s)) if (s.votes[i] === null) s.votes[i] = last;
   const counts = s.nominees.map((seat) => ({ seat, n: s.votes.filter((v) => v === seat).length }));
   s.log.push({ day: s.day, kind: "votes", votes: counts });
   const top = Math.max(...counts.map((c) => c.n));
@@ -408,18 +427,49 @@ function tally(s: MafiaState, now: number): void {
     startDefense(s, leaders, now);
     return;
   }
-  s.log.push({ day: s.day, kind: "noElimination" });
-  startNight(s, now);
+  // Tied again: ask whether all of them should leave (more than half of the table must agree).
+  s.nominees = leaders;
+  s.evictYes = Array(s.n).fill(false);
+  s.answered = s.alive.map((a) => !a);
+  for (const i of aliveSeats(s)) if (s.bots[i]) botEvict(s, i);
+  enter(s, "evict", now, s.dur.evict);
+  settle(s, now);
+}
+
+function evictNeed(s: MafiaState): number {
+  return Math.floor(aliveSeats(s).length / 2) + 1;
+}
+
+function endEvict(s: MafiaState, now: number): void {
+  const yes = s.evictYes.filter((y, i) => y && s.alive[i]).length;
+  const need = evictNeed(s);
+  s.log.push({ day: s.day, kind: "evictVote", yes, need });
+  if (yes < need) {
+    s.log.push({ day: s.day, kind: "noElimination" });
+    return startNight(s, now);
+  }
+  eliminateAll(s, s.nominees.filter((i) => s.alive[i]), now);
 }
 
 function eliminate(s: MafiaState, seat: number, now: number): void {
-  s.alive[seat] = false;
-  s.log.push({ day: s.day, kind: "eliminated", seat });
+  eliminateAll(s, [seat], now);
+}
+
+/** Voted out (one or several): each one says last words, then night falls. */
+function eliminateAll(s: MafiaState, seats: number[], now: number): void {
+  for (const seat of seats) {
+    s.alive[seat] = false;
+    s.log.push({ day: s.day, kind: "eliminated", seat });
+  }
   if (checkWin(s)) return;
   s.then = "night";
-  s.speaker = seat;
-  s.queue = [];
-  enter(s, "lastWill", now, speakMs(s, seat, s.dur.lastWill));
+  lastWords(s, seats, now);
+}
+
+function lastWords(s: MafiaState, seats: number[], now: number): void {
+  s.speaker = seats[0];
+  s.queue = seats.slice(1);
+  enter(s, "lastWill", now, speakMs(s, s.speaker, s.dur.lastWill));
 }
 
 function startNight(s: MafiaState, now: number): void {
@@ -428,6 +478,7 @@ function startNight(s: MafiaState, now: number): void {
   s.nominees = [];
   s.nominators = [];
   s.target = null;
+  s.maniacTarget = null;
   s.healed = null;
   s.mafiaPicks = Array(s.n).fill(null);
   s.mafiaLocked = Array(s.n).fill(false);
@@ -437,8 +488,10 @@ function startNight(s: MafiaState, now: number): void {
   settle(s, now);
 }
 
+type NightTurn = "nightDon" | "nightManiac" | "nightDetective" | "nightDoctor";
+
 /** The next night turn; a dead or bot player's turn still takes a short random time. */
-function nightTurn(s: MafiaState, phase: "nightDetective" | "nightDoctor" | "nightDon", role: MafiaRole, now: number): void {
+function nightTurn(s: MafiaState, phase: NightTurn, role: MafiaRole, now: number): void {
   s.nightPick = null;
   const seat = seatOf(s, role);
   const human = seat >= 0 && s.alive[seat] && !s.bots[seat];
@@ -447,6 +500,7 @@ function nightTurn(s: MafiaState, phase: "nightDetective" | "nightDoctor" | "nig
   if (seat >= 0 && s.alive[seat] && s.bots[seat]) {
     if (phase === "nightDetective") botCheck(s, seat, "detective");
     else if (phase === "nightDoctor") botHeal(s, seat);
+    else if (phase === "nightManiac") botManiac(s, seat);
     else botCheck(s, seat, "don");
   }
 }
@@ -464,20 +518,31 @@ function endMafiaTurn(s: MafiaState, now: number): void {
     target = best >= 0 ? best : null;
   }
   s.target = target !== null && s.alive[target] ? target : null;
-  nightTurn(s, "nightDetective", "detective", now);
+  nightTurn(s, "nightDon", "don", now);
+}
+
+/** After the Don: the maniac, who sleeps through the first night (the one after day 1). */
+function afterDon(s: MafiaState, now: number): void {
+  if (s.day >= 2 && s.roles.includes("maniac")) nightTurn(s, "nightManiac", "maniac", now);
+  else nightTurn(s, "nightDetective", "detective", now);
 }
 
 function dawn(s: MafiaState, now: number): void {
   s.day++;
-  const dead = s.target !== null && s.target !== s.healed ? s.target : null;
+  // The mafia's and the maniac's victims die, unless the doctor saved them.
+  const dead = [...new Set([s.target, s.maniacTarget])]
+    .filter((x): x is number => x !== null && x !== s.healed && s.alive[x])
+    .sort((a, b) => a - b);
   s.nightPick = null;
   s.mafiaPicks = Array(s.n).fill(null);
   s.mafiaLocked = Array(s.n).fill(false);
-  if (dead !== null) {
-    s.alive[dead] = false;
-    s.log.push({ day: s.day, kind: "killed", seat: dead });
-  } else s.log.push({ day: s.day, kind: "quiet" });
-  s.speaker = dead ?? -1;
+  for (const d of dead) {
+    s.alive[d] = false;
+    s.log.push({ day: s.day, kind: "killed", seat: d });
+  }
+  if (!dead.length) s.log.push({ day: s.day, kind: "quiet" });
+  s.speaker = dead[0] ?? -1;
+  s.queue = dead.slice(1);
   if (checkWin(s)) return;
   enter(s, "dawn", now, s.dur.dawn);
 }
@@ -485,7 +550,7 @@ function dawn(s: MafiaState, now: number): void {
 /** Multi-player phases end a moment after everyone has answered. */
 function settle(s: MafiaState, now: number): void {
   let done = false;
-  if (s.phase === "reask" || s.phase === "vote") done = s.answered.every(Boolean);
+  if (s.phase === "reask" || s.phase === "vote" || s.phase === "evict") done = s.answered.every(Boolean);
   else if (s.phase === "nightMafia") done = aliveMafia(s).every((i) => s.mafiaLocked[i]);
   if (done) s.endsAt = Math.min(s.endsAt, now + s.dur.linger);
 }
@@ -505,7 +570,8 @@ export function mafiaTick(prev: MafiaState, now = Date.now()): MafiaState {
       } else startDay(s, now);
       break;
     case "lastWill":
-      if (s.then === "night") startNight(s, now);
+      if (s.queue.length) lastWords(s, s.queue, now);
+      else if (s.then === "night") startNight(s, now);
       else startDay(s, now);
       break;
     case "discussion":
@@ -529,16 +595,23 @@ export function mafiaTick(prev: MafiaState, now = Date.now()): MafiaState {
     case "vote":
       tally(s, now);
       break;
+    case "evict":
+      endEvict(s, now);
+      break;
     case "nightMafia":
       endMafiaTurn(s, now);
+      break;
+    // The night in the video's order: mafia, Don, maniac, detective, doctor.
+    case "nightDon":
+      afterDon(s, now);
+      break;
+    case "nightManiac":
+      nightTurn(s, "nightDetective", "detective", now);
       break;
     case "nightDetective":
       nightTurn(s, "nightDoctor", "doctor", now);
       break;
     case "nightDoctor":
-      nightTurn(s, "nightDon", "don", now);
-      break;
-    case "nightDon":
       dawn(s, now);
       break;
   }
@@ -606,6 +679,15 @@ export function applyMafia(prev: MafiaState, seat: number, a: MafiaAction, now =
     }
     case "pick":
     case "lock": {
+      if (a.t === "pick" && s.phase === "nightManiac") {
+        if (!alive || role !== "maniac") throw new RuleError("Not your turn");
+        if (s.nightPick !== null) throw new RuleError("You already chose tonight");
+        const target = Number(a.seat);
+        if (!(target >= 0 && target < s.n) || target === seat || !s.alive[target]) throw new RuleError("Pick another player");
+        maniacPick(s, target);
+        s.endsAt = Math.min(s.endsAt, now + s.dur.linger);
+        return s;
+      }
       if (s.phase !== "nightMafia") throw new RuleError("Not now");
       if (!alive || !isMafiaRole(role)) throw new RuleError("Not your turn");
       if (s.mafiaLocked[seat]) throw new RuleError("You already locked in");
@@ -641,6 +723,15 @@ export function applyMafia(prev: MafiaState, seat: number, a: MafiaAction, now =
       s.endsAt = Math.min(s.endsAt, now + s.dur.linger);
       return s;
     }
+    case "evict": {
+      if (s.phase !== "evict") throw new RuleError("Not now");
+      if (!alive) throw new RuleError("You are out of the game");
+      if (s.answered[seat]) throw new RuleError("You already answered");
+      s.evictYes[seat] = !!a.yes;
+      s.answered[seat] = true;
+      settle(s, now);
+      return s;
+    }
     case "foul": {
       if (!alive) throw new RuleError("You are out of the game");
       if (isNight(s.phase)) throw new RuleError("Nobody talks at night");
@@ -662,6 +753,11 @@ function check(s: MafiaState, target: number, as: "detective" | "don"): void {
   s.nightPick = target;
   if (as === "detective") s.detectiveChecks.push({ night: s.day + 1, seat: target, hit: isMafiaRole(s.roles[target]) });
   else s.donChecks.push({ night: s.day + 1, seat: target, hit: s.roles[target] === "detective" });
+}
+
+function maniacPick(s: MafiaState, target: number): void {
+  s.nightPick = target;
+  s.maniacTarget = target;
 }
 
 function heal(s: MafiaState, target: number): void {
@@ -698,8 +794,9 @@ function foulOut(s: MafiaState, seat: number, now: number): void {
     settle(s, now);
     return;
   }
-  if (s.phase === "reask") {
+  if (s.phase === "reask" || s.phase === "evict") {
     s.answered[seat] = true;
+    s.evictYes[seat] = false;
     settle(s, now);
     return;
   }
@@ -725,6 +822,18 @@ function botVote(s: MafiaState, seat: number): void {
   const t = pickOne(s, options.length ? options : s.nominees.filter((i) => i !== seat));
   s.votes[seat] = t ?? null;
   s.answered[seat] = true;
+}
+
+function botEvict(s: MafiaState, seat: number): void {
+  const mafia = isMafiaRole(s.roles[seat]);
+  // Bots agree when none of the tied players is on their own side.
+  s.evictYes[seat] = !s.nominees.includes(seat) && !(mafia && s.nominees.some((i) => isMafiaRole(s.roles[i]))) && rand(s) < 0.6;
+  s.answered[seat] = true;
+}
+
+function botManiac(s: MafiaState, seat: number): void {
+  const t = pickOne(s, aliveSeats(s).filter((i) => i !== seat));
+  if (t !== undefined) maniacPick(s, t);
 }
 
 function botMafiaPick(s: MafiaState, seat: number): void {
@@ -776,7 +885,9 @@ export function mafiaView(s: MafiaState, you: number | null, now = Date.now()) {
     /** Has this speaker already named a candidate / said none today. */
     decided: me !== null ? s.decided[me] : false,
     /** reask / vote: who already answered (not what). */
-    answered: s.phase === "reask" || s.phase === "vote" ? s.answered : null,
+    answered: s.phase === "reask" || s.phase === "vote" || s.phase === "evict" ? s.answered : null,
+    myEvict: me !== null && s.phase === "evict" && s.answered[me] ? s.evictYes[me] : null,
+    evictNeed: s.phase === "evict" ? evictNeed(s) : 0,
     myVote: me !== null && s.phase === "vote" ? s.votes[me] : null,
     tieRound: s.tieRound,
     /** The mafia see each other's picks live. */
@@ -785,7 +896,10 @@ export function mafiaView(s: MafiaState, you: number | null, now = Date.now()) {
     /** The night role's own choice this turn. */
     nightPick:
       me !== null &&
-      ((s.phase === "nightDetective" && myRole === "detective") || (s.phase === "nightDoctor" && myRole === "doctor") || (s.phase === "nightDon" && myRole === "don"))
+      ((s.phase === "nightDetective" && myRole === "detective") ||
+        (s.phase === "nightDoctor" && myRole === "doctor") ||
+        (s.phase === "nightDon" && myRole === "don") ||
+        (s.phase === "nightManiac" && myRole === "maniac"))
         ? s.nightPick
         : null,
     checks: myRole === "detective" ? s.detectiveChecks : myRole === "don" ? s.donChecks : [],
