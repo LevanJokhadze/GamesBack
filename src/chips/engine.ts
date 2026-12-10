@@ -1,19 +1,21 @@
 // Chip Joker ("ჯოკერი ჩიპებზე"): Joker played for play chips.
 //
-// Rules (as the person described them, with the gaps filled in; see README):
+// Rules (the person's rules text of 2026-12-10, gaps filled in; see README):
 // - 40 cards: A down to 6 in all four suits (36) plus 4 jokers. Everyone gets 10 cards, so all
 //   40 are dealt and the player left of the dealer names trump from their first 3 cards.
-// - The stake is a multiple of 10. Bidding works like Joker (the dealer may not make the bids add
-//   up to 10). Each bid costs bid x stake x 10 chips, paid into the deal's pot at once
-//   (bids 3,2,5,4 at stake 10 -> pot 1400).
-// - A player who takes exactly their bid gets bid/10 of the pot (bid 5 -> 50% -> 700).
-// - What is left in the pot (the failed players' money) is frozen in the bank.
-// - Khishti (bid 1+ and took nothing) also pays a commission of 20/30/50% of the pot to the bank.
-// - After 4 pulkas (4 deals each) the two richest players play a final, 20 cards each. Whoever
-//   takes more tricks takes the bank (a 10-10 tie splits it). Before their first card of the
-//   final either finalist may declare N tricks (11-20): they go all-in, the opponent matches the
-//   same amount, and the declarer takes that pot with N or more tricks, otherwise the opponent does.
-// - The richest player at the end wins.
+// - The table agrees a stake (a multiple of 10), the starting chips and the khishti penalty %.
+// - Bidding works like Joker (the bids may never add up to 10). Each bid costs bid x stake, paid
+//   into the deal's pot at once (bids 3,2,5,4 at stake 10 -> pot 140).
+// - A player who takes exactly their bid gets bid/10 of the pot (bid 5 -> 50% -> 70).
+// - What is left in the pot is frozen in the bank.
+// - Khishti (bid 1+ and took nothing) also pays a penalty of 20/30/50% of the pot to the bank.
+// - After 4 pulkas (4 deals each) the two richest play a final, 20 cards each. Whoever takes more
+//   tricks wins the bank and is the champion; 10-10 adds a blind (one stake each) to the bank and
+//   the final is dealt again.
+// - All-in: before their first card of the final a finalist may declare an exact number of tricks
+//   with all their chips. The opponent calls (naming their own exact number) or folds and loses
+//   the game, handing over all their chips. The matched amount goes into the pot: an exact prediction wins it; if both miss the
+//   final is dealt again with the wager still in the pot.
 
 import { Card, Suit, SUITS, makeCard, rng, shuffle, sortHand } from "../engine/cards";
 import { JokerMode, Play, RuleError, legalCards as jokerLegalCards, trickWinner, validateJokerMode } from "../engine/game";
@@ -25,20 +27,37 @@ export const CHIPS_COMMISSIONS = [20, 30, 50];
 export const CHIPS_DEFAULT_COMMISSION = 20;
 export const CHIPS_PULKA_OPTIONS = [1, 2, 4];
 export const CHIPS_DEFAULT_PULKAS = 4;
-/** Everyone starts with this many stakes in chips (stake 10 -> 10,000 chips). */
-export const START_STAKES = 1000;
+/** Starting chips the table can agree on. */
+export const CHIPS_START_OPTIONS = [500, 1000, 2000, 5000, 10000];
+export const CHIPS_DEFAULT_START = 1000;
+/** A final that keeps ending in a tie is settled after this many deals (bank and wager split). */
+export const MAX_FINAL_DEALS = 8;
 export const MAIN_HAND = 10;
 export const FINAL_HAND = 20;
 /** The result of a deal stays on screen this long before the next deal. */
 export const DEAL_OVER_MS = 5000;
 
-export type ChipsPhase = "trump" | "bidding" | "playing" | "dealOver" | "gameOver";
+export type ChipsPhase = "trump" | "bidding" | "playing" | "allin" | "dealOver" | "gameOver";
 
 export interface ChipsConfig {
   stake: number;
   /** Khishti commission, percent of the deal's pot. */
   commission: number;
   pulkas: number;
+  /** Chips everyone starts with. */
+  start: number;
+}
+
+/** Final all-in: the declarer's exact number, the caller's exact number once called. */
+export interface Allin {
+  seat: number;
+  n: number;
+  /** Set when the opponent called. */
+  call: number | null;
+  /** Chips each finalist put in (the matched amount). */
+  amount: number;
+  /** Whose turn it was when the all-in was declared (play goes on from there). */
+  resume: number;
 }
 
 export interface ChipsDealResult {
@@ -53,10 +72,16 @@ export interface ChipsDealResult {
   commission: number[];
   /** Chips that went to the bank in this deal. */
   toBank: number;
-  /** Final only: the declaration and who won its pot. */
-  declare?: { seat: number; n: number; amount: number; won: boolean } | null;
+  /** Final only: the all-in and who won its pot (null winner = both missed, it carries over). */
+  allin?: { seat: number; n: number; call: number | null; amount: number; winner: number | null } | null;
   /** Final only: bank paid out, by seat. */
   bankPaid?: number[];
+  /** Final only: the final is dealt again (tie or an unsettled all-in). */
+  replay?: boolean;
+  /** Final only: blinds added to the bank after a 10-10 tie. */
+  blinds?: number;
+  /** Final only: someone folded to an all-in. */
+  fold?: number;
 }
 
 export interface ChipsState {
@@ -87,11 +112,15 @@ export interface ChipsState {
   pot: number;
   /** Frozen money, paid to the winner of the final. */
   bank: number;
-  /** Cards played so far by each seat in this deal (final declarations are only before the first). */
+  /** Cards played so far by each seat in this deal (an all-in is only before your first). */
   played: number[];
-  declare: { seat: number; n: number; amount: number } | null;
+  allin: Allin | null;
+  /** Deals played in the final (ties are dealt again). */
+  finalDeals: number;
   history: ChipsDealResult[];
-  /** Seats from richest to poorest, when the game is over. */
+  /** Winner of the final. */
+  champion: number | null;
+  /** Champion first, then the others from richest to poorest, when the game is over. */
   ranking: number[] | null;
 }
 
@@ -100,6 +129,8 @@ export type ChipsAction =
   | { t: "bid"; bid: number }
   | { t: "play"; cardId: string; joker?: JokerMode }
   | { t: "declare"; n: number }
+  | { t: "call"; n: number }
+  | { t: "fold" }
   | { t: "next" };
 
 export function chipsDeck(): Card[] {
@@ -110,7 +141,7 @@ export function chipsDeck(): Card[] {
 }
 
 export function bidCost(bid: number, stake: number): number {
-  return bid * stake * MAIN_HAND;
+  return bid * stake;
 }
 
 export function newChips(config: Partial<ChipsConfig> = {}, seed = Date.now()): ChipsState {
@@ -118,8 +149,9 @@ export function newChips(config: Partial<ChipsConfig> = {}, seed = Date.now()): 
     stake: CHIPS_STAKES.includes(Number(config.stake)) ? Number(config.stake) : CHIPS_DEFAULT_STAKE,
     commission: CHIPS_COMMISSIONS.includes(Number(config.commission)) ? Number(config.commission) : CHIPS_DEFAULT_COMMISSION,
     pulkas: CHIPS_PULKA_OPTIONS.includes(Number(config.pulkas)) ? Number(config.pulkas) : CHIPS_DEFAULT_PULKAS,
+    start: CHIPS_START_OPTIONS.includes(Number(config.start)) ? Number(config.start) : CHIPS_DEFAULT_START,
   };
-  const start = cfg.stake * START_STAKES;
+  const start = cfg.start;
   const rand = rng(seed);
   const s: ChipsState = {
     kind: "chips",
@@ -145,8 +177,10 @@ export function newChips(config: Partial<ChipsConfig> = {}, seed = Date.now()): 
     pot: 0,
     bank: 0,
     played: [0, 0, 0, 0],
-    declare: null,
+    allin: null,
+    finalDeals: 0,
     history: [],
+    champion: null,
     ranking: null,
   };
   return startDeal(s);
@@ -172,9 +206,9 @@ function startDeal(s: ChipsState): ChipsState {
   s.took = [0, 0, 0, 0];
   s.trick = [];
   s.lastTrick = null;
-  s.pot = 0;
+  // An all-in nobody won stays in the pot for the next final deal.
+  if (!(s.stage === "final" && s.allin)) s.pot = 0;
   s.played = [0, 0, 0, 0];
-  s.declare = null;
   s.turn = nextPlayer(s, s.dealer);
   s.phase = "trump";
   return s;
@@ -213,17 +247,22 @@ export function chipsLegalCards(s: ChipsState, seat: number): Card[] {
   return jokerLegalCards(asJoker(s), seat);
 }
 
-/** Final: the declaration a seat may make now (the lowest and highest N), or null. */
+/** Final: the all-in a seat may declare now (exact tricks, lowest and highest), or null. */
 export function declareRange(s: ChipsState, seat: number): { min: number; max: number } | null {
-  if (s.stage !== "final" || s.phase !== "playing" || s.turn !== seat || s.declare) return null;
+  if (s.stage !== "final" || s.phase !== "playing" || s.turn !== seat || s.allin) return null;
   if (s.played[seat] > 0) return null;
-  if (s.chips[seat] <= 0) return null;
   const opp = s.players.find((p) => p !== seat)!;
-  if (s.chips[opp] <= 0) return null;
-  return { min: FINAL_HAND / 2 + 1, max: FINAL_HAND };
+  if (s.chips[seat] <= 0 || s.chips[opp] <= 0) return null;
+  return { min: 0, max: FINAL_HAND };
+}
+
+/** Final: the number the caller may not name (the two numbers may not add up to 20), or null. */
+export function forbiddenCall(s: ChipsState): number | null {
+  return s.phase === "allin" && s.allin ? FINAL_HAND - s.allin.n : null;
 }
 
 export function chipsActor(s: ChipsState): number | null {
+  if (s.phase === "allin") return s.turn;
   if (s.phase === "dealOver" || s.phase === "gameOver") return null;
   return s.turn;
 }
@@ -275,16 +314,47 @@ export function applyChips(state: ChipsState, seat: number, a: ChipsAction): Chi
     }
     case "declare": {
       const range = declareRange(s, seat);
-      if (!range) throw new RuleError("You can't declare now");
+      if (!range) throw new RuleError("You can't go all-in now");
       const n = Number(a.n);
       if (!Number.isInteger(n) || n < range.min || n > range.max) throw new RuleError("Bad number of tricks");
       const opp = s.players.find((p) => p !== seat)!;
-      // All-in, matched by the same amount from the opponent (no more than they have).
-      const amount = Math.min(s.chips[seat], s.chips[opp]);
-      s.chips[seat] -= amount;
-      s.chips[opp] -= amount;
-      s.pot += amount * 2;
-      s.declare = { seat, n, amount };
+      // All-in: the opponent answers first (call or fold); only the matched amount is at stake.
+      s.allin = { seat, n, call: null, amount: Math.min(s.chips[seat], s.chips[opp]), resume: s.turn };
+      s.phase = "allin";
+      s.turn = opp;
+      return s;
+    }
+    case "call": {
+      if (s.phase !== "allin" || !s.allin) throw new RuleError("Nothing to call");
+      const n = Number(a.n);
+      if (!Number.isInteger(n) || n < 0 || n > FINAL_HAND || n === forbiddenCall(s)) throw new RuleError("Bad number of tricks");
+      const al = s.allin;
+      al.call = n;
+      s.chips[al.seat] -= al.amount;
+      s.chips[seat] -= al.amount;
+      s.pot += al.amount * 2;
+      s.phase = "playing";
+      s.turn = al.resume;
+      return s;
+    }
+    case "fold": {
+      if (s.phase !== "allin" || !s.allin) throw new RuleError("Nothing to fold");
+      // Folding gives up the game: all the folder's chips go to the declarer, who wins the final
+      // and takes the bank.
+      const winner = s.allin.seat;
+      const bankPaid = [0, 0, 0, 0];
+      bankPaid[winner] = s.bank;
+      const paid = [0, 0, 0, 0];
+      paid[winner] = s.pot + s.chips[seat];
+      s.chips[seat] = 0;
+      s.chips[winner] += s.bank + paid[winner];
+      s.history.push({ final: true, dealer: s.dealer, bids: [null, null, null, null], took: s.took.slice(), pot: s.pot, paid, commission: [0, 0, 0, 0], toBank: 0, allin: { ...s.allin, winner: null }, bankPaid, fold: seat });
+      s.bank = 0;
+      s.pot = 0;
+      s.allin = null;
+      s.champion = winner;
+      s.turn = -1;
+      finishGame(s);
       return s;
     }
     case "play": {
@@ -340,29 +410,70 @@ function finishDeal(s: ChipsState): ChipsState {
     s.history.push({ final: false, dealer: s.dealer, bids: s.bids.slice(), took: s.took.slice(), pot, paid, commission, toBank });
   } else {
     const [a, b] = s.players;
-    let declare: ChipsDealResult["declare"] = null;
-    if (s.declare) {
-      const d = s.declare;
-      const opp = d.seat === a ? b : a;
-      const won = s.took[d.seat] >= d.n;
-      paid[won ? d.seat : opp] += s.pot;
-      declare = { ...d, won };
+    s.finalDeals += 1;
+    let allin: ChipsDealResult["allin"] = null;
+    let wagerOpen = false;
+    if (s.allin && s.allin.call !== null) {
+      const al = s.allin;
+      const opp = al.seat === a ? b : a;
+      const winner = s.took[al.seat] === al.n ? al.seat : s.took[opp] === al.call ? opp : null;
+      if (winner !== null) paid[winner] += s.pot;
+      else wagerOpen = true;
+      allin = { seat: al.seat, n: al.n, call: al.call, amount: al.amount, winner };
     }
+    const tie = s.took[a] === s.took[b];
+    const last = s.finalDeals >= MAX_FINAL_DEALS;
     const bankPaid = [0, 0, 0, 0];
-    if (s.took[a] === s.took[b]) {
+    let blinds = 0;
+    if (!tie) {
+      const w = s.took[a] > s.took[b] ? a : b;
+      bankPaid[w] = s.bank;
+      s.champion = w;
+    } else if (last) {
+      // Endless ties: split the bank.
       bankPaid[a] = Math.floor(s.bank / 2);
       bankPaid[b] = s.bank - bankPaid[a];
-    } else bankPaid[s.took[a] > s.took[b] ? a : b] = s.bank;
+    } else {
+      // 10-10: each finalist adds a blind (one stake) to the bank and the final is dealt again.
+      for (const p of [a, b]) {
+        const blind = Math.min(s.chips[p], s.config.stake);
+        s.chips[p] -= blind;
+        blinds += blind;
+      }
+    }
+    if (wagerOpen && last) {
+      paid[a] += Math.floor(s.pot / 2);
+      paid[b] += s.pot - Math.floor(s.pot / 2);
+      wagerOpen = false;
+    }
     for (let i = 0; i < CHIPS_SEATS; i++) s.chips[i] += paid[i] + bankPaid[i];
-    s.history.push({ final: true, dealer: s.dealer, bids: [null, null, null, null], took: s.took.slice(), pot: s.pot, paid, commission, toBank: 0, declare, bankPaid });
-    s.bank = 0;
-  }
-  s.pot = 0;
+    const replay = (tie || wagerOpen) && !last;
+    s.history.push({ final: true, dealer: s.dealer, bids: [null, null, null, null], took: s.took.slice(), pot: s.pot, paid, commission, toBank: blinds, allin, bankPaid, replay, blinds });
+    s.bank = s.bank - bankPaid[a] - bankPaid[b] + blinds;
+    if (replay) {
+      // A won all-in is settled; an unsettled one stays in the pot with the same numbers.
+      if (!wagerOpen) {
+        s.allin = null;
+        s.pot = 0;
+      }
+      s.dealsPlayed += 1;
+      s.phase = "dealOver";
+      s.turn = -1;
+      return s;
+    }
+    s.allin = null;
+  }  s.pot = 0;
   s.dealsPlayed += 1;
   s.phase = "dealOver";
   s.turn = -1;
   if (s.stage === "final") finishGame(s);
   return s;
+}
+
+/** Champion first (when there is one), then the others from richest to poorest. */
+function finalRanking(s: ChipsState): number[] {
+  const r = rankByChips(s.chips);
+  return s.champion === null ? r : [s.champion, ...r.filter((x) => x !== s.champion)];
 }
 
 /** Seats from richest to poorest (earlier seat first on equal chips). */
@@ -372,11 +483,16 @@ export function rankByChips(chips: number[]): number[] {
 
 function finishGame(s: ChipsState): void {
   s.phase = "gameOver";
-  s.ranking = rankByChips(s.chips);
+  s.ranking = finalRanking(s);
   s.hands = [[], [], [], []];
 }
 
 function nextDeal(s: ChipsState): ChipsState {
+  if (s.stage === "final") {
+    // The final is dealt again: the other finalist deals.
+    s.dealer = s.players.find((p) => p !== s.dealer)!;
+    return startDeal(s);
+  }
   s.dealer = (s.dealer + 1) % CHIPS_SEATS;
   if (s.dealInPulka + 1 < CHIPS_SEATS) {
     s.dealInPulka += 1;
@@ -418,8 +534,10 @@ export function chipsView(s: ChipsState, you: number | null) {
     startChips: s.startChips,
     pot: s.pot,
     bank: s.bank,
-    declare: s.declare,
+    allin: s.allin,
+    finalDeals: s.finalDeals,
     history: s.history,
+    champion: s.champion,
     ranking: s.ranking,
     handCounts: s.hands.map((h) => h.length),
     hand: you !== null ? chipsVisibleHand(s, you) : [],
@@ -427,5 +545,7 @@ export function chipsView(s: ChipsState, you: number | null) {
     legalBids: you !== null ? chipsLegalBids(s, you) : [],
     forbiddenBid: you !== null && s.phase === "bidding" ? chipsForbiddenBid(s, you) : null,
     declareRange: you !== null ? declareRange(s, you) : null,
+    mustAnswer: you !== null && s.phase === "allin" && s.turn === you,
+    forbiddenCall: forbiddenCall(s),
   };
 }
