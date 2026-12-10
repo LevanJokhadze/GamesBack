@@ -66,7 +66,8 @@ import {
   CHIPS_DEFAULT_COMMISSION,
   CHIPS_DEFAULT_PULKAS,
   CHIPS_DEFAULT_STAKE,
-  CHIPS_PULKA_OPTIONS,
+  CHIPS_DEFAULT_START,
+  CHIPS_START_OPTIONS,
   CHIPS_STAKES,
   ChipsAction,
   ChipsState,
@@ -91,10 +92,11 @@ export interface RoomConfig extends GameConfig {
   bb?: number;
   /** Backgammon: match length in points. */
   matchTo?: number;
-  /** Chip Joker: stake (a multiple of 10), khishti commission in percent, number of pulkas. */
+  /** Chip Joker: stake (a multiple of 10), khishti penalty in percent, number of pulkas (4), starting chips. */
   stake?: number;
   commission?: number;
   pulkas?: number;
+  start?: number;
 }
 
 type AnyGame = GameState | BuraState | PokerState | BgState | MafiaState | ChipsState;
@@ -348,7 +350,7 @@ export class RoomCore {
         ...(game === "poker" ? { seats: POKER_DEFAULT_SEATS, bb: DEFAULT_BIG_BLIND } : {}),
         ...(game === "backgammon" ? { matchTo: DEFAULT_MATCH_LENGTH } : {}),
         ...(game === "mafia" ? { seats: MAFIA_DEFAULT_SEATS } : {}),
-        ...(game === "chips" ? { stake: CHIPS_DEFAULT_STAKE, commission: CHIPS_DEFAULT_COMMISSION, pulkas: CHIPS_DEFAULT_PULKAS } : {}),
+        ...(game === "chips" ? { stake: CHIPS_DEFAULT_STAKE, commission: CHIPS_DEFAULT_COMMISSION, pulkas: CHIPS_DEFAULT_PULKAS, start: CHIPS_DEFAULT_START } : {}),
       },
       game: null,
       deadline: null,
@@ -712,9 +714,10 @@ export class RoomCore {
             options.includes(Number(v)) ? Number(v) : cur !== undefined && options.includes(cur) ? cur : def;
           const stake = pick(msg.config.stake, CHIPS_STAKES, d.config.stake, CHIPS_DEFAULT_STAKE);
           const commission = pick(msg.config.commission, CHIPS_COMMISSIONS, d.config.commission, CHIPS_DEFAULT_COMMISSION);
-          const pulkas = pick(msg.config.pulkas, CHIPS_PULKA_OPTIONS, d.config.pulkas, CHIPS_DEFAULT_PULKAS);
+          const start = pick(msg.config.start, CHIPS_START_OPTIONS, d.config.start, CHIPS_DEFAULT_START);
+          // Always 4 pulkas (the rules); the start must pay for at least one bid of 1.
           this.resizeSeats(SEATS);
-          d.config = { mode, khishti, pairs, game, stake, commission, pulkas };
+          d.config = { mode, khishti, pairs, game, stake, commission, pulkas: CHIPS_DEFAULT_PULKAS, start: Math.max(start, stake) };
         } else {
           this.resizeSeats(SEATS);
           d.config = { mode, khishti, pairs, game };
@@ -788,7 +791,7 @@ export class RoomCore {
               : d.config.game === "backgammon"
                 ? newBackgammon({ matchTo: d.config.matchTo }, seed)
               : d.config.game === "chips"
-                ? newChips({ stake: d.config.stake, commission: d.config.commission, pulkas: d.config.pulkas }, seed)
+                ? newChips({ stake: d.config.stake, commission: d.config.commission, pulkas: d.config.pulkas, start: d.config.start }, seed)
               : d.config.game === "mafia"
                 ? newMafia({ seats: d.seats.length, bots: d.seats.map((s) => !s || s.playerId === null) }, seed)
                 : newGame(d.config, seed);
@@ -1019,7 +1022,7 @@ export class RoomCore {
     if (isMafiaGame(g)) return `${g.day}:${g.phase}:${g.speaker}:${g.endsAt}`;
     if (isPokerGame(g)) return `${g.handNo}:${g.phase}:${g.street}:${g.turn}:${g.step}`;
     if (isBgGame(g)) return `${g.gameNo}:${g.phase}:${g.turn}:${g.step}`;
-    if (isChipsGame(g)) return `${g.dealsPlayed}:${g.phase}:${g.turn}:${g.trick.length}:${g.hands[g.turn]?.length ?? 0}:${g.declare ? 1 : 0}`;
+    if (isChipsGame(g)) return `${g.dealsPlayed}:${g.phase}:${g.turn}:${g.trick.length}:${g.hands[g.turn]?.length ?? 0}:${g.allin ? (g.allin.call === null ? 1 : 2) : 0}`;
     return `${g.dealsPlayed}:${g.phase}:${g.turn}:${g.trick.length}:${g.hands[g.turn]?.length ?? 0}`;
   }
 

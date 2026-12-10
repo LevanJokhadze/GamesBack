@@ -118,16 +118,17 @@ Code in `src/mafia/`. The server runs every phase on a clock and tells clients w
 
 ## Chip Joker (4 players, play chips, unrated)
 
-Joker played for play chips (`game: "chips"`, engine in `src/chips/`, message `{t:"chips", action}`).
+Joker played for play chips (`game: "chips"`, engine in `src/chips/`, message `{t:"chips", action}`). Follows the person's rules text of 2026-12-10.
 
-- 40 cards: A down to 6 in all four suits plus 4 jokers; 10 cards each, so the player left of the dealer names trump from their first 3 cards (or no trump).
-- Stake 10 / 20 / 50 / 100 (always a multiple of 10). Everyone starts with 1000 stakes (stake 10 = 10,000 chips).
-- Bidding as in Joker (the dealer may not make the bids add up to 10). A bid costs `bid x stake x 10`, paid into the deal's pot at once: bids 3,2,5,4 at stake 10 make a 1400 pot. You can't bid more than you can pay for.
-- Make your bid exactly and you take `bid/10` of the pot (bid 5 = 50% = 700). Whatever is left in the pot (the failed bids) is frozen in the bank.
-- Khishti (bid 1+ and took nothing) also pays a commission of 20%, 30% or 50% of the pot (table setting) into the bank.
-- 4 pulkas of 4 deals (table can also pick 1 or 2). Then the two richest play a final with 20 cards each; the richer one deals, the other names trump and leads. Whoever takes more tricks wins the bank; 10-10 splits it.
-- Final declaration: before your first card of the final you may declare 11-20 tricks. You go all-in and the opponent puts in the same amount (no more than they have); take N or more and that pot is yours, otherwise it is theirs. Only one declaration per final.
-- The richest player at the end wins. Not rated, nothing written to match history; a player who stops answering gets the usual warning, then a bot plays for them (no Elo penalty).
+- 40 cards: A down to 6 in all four suits plus 4 jokers; 10 cards each, so the player left of the dealer names trump from their first 3 cards (or no trump). Card play is classic Joker (must follow suit, else trump; the highest card of the led suit wins without trump or joker; all four jokers are equal, a later high joker beats an earlier one).
+- The table agrees the stake (10 / 20 / 50 / 100), starting chips (500 / 1,000 / 2,000 / 5,000 / 10,000) and the khishti penalty (20 / 30 / 50%) in the lobby; everyone sees them before the host starts.
+- Bidding as in Joker (the bids may never add up to 10). A bid costs `bid x stake`, paid into the deal's pot: bids 3,2,5,4 at stake 10 make a 140 pot. You can't bid more than you can pay for.
+- Make your bid exactly and you take `bid/10` of the pot (bid 5 = 50% = 70). The rest of the pot freezes in the bank.
+- Khishti (bid 1+ and took nothing) also pays 20/30/50% of the pot from their own chips into the bank.
+- Always 4 pulkas of 4 deals. Then the two richest play a 20-card final (ties for a place: the earlier seat goes through). Whoever takes more tricks wins the whole bank and is the champion. 10-10: each finalist adds a blind of one stake to the bank and the final is dealt again.
+- All-in: before your first card of the final you may declare an exact number of tricks (0-20) with all your chips. The opponent must call, naming their own exact number (not 20 minus yours), or fold: they give up the game, all their chips go to the declarer, and the declarer takes the bank and is champion. On a call both put in the smaller stack. Whoever is exact takes that pot; if both miss, the final is dealt again with the wager still in the pot. One all-in per final.
+- A final that ties 8 times in a row is settled by splitting the bank and any wager.
+- Not rated; a player who stops answering gets the usual warning, then a bot plays for them (no Elo penalty).
 
 ## Rating (Elo)
 
