@@ -61,9 +61,26 @@ import {
   mafiaView,
   newMafia,
 } from "./mafia";
+import {
+  CHIPS_COMMISSIONS,
+  CHIPS_DEFAULT_COMMISSION,
+  CHIPS_DEFAULT_PULKAS,
+  CHIPS_DEFAULT_STAKE,
+  CHIPS_PULKA_OPTIONS,
+  CHIPS_STAKES,
+  ChipsAction,
+  ChipsState,
+  applyChips,
+  chipsActor,
+  chipsAutoDelay,
+  chipsAutoLastCard,
+  chipsBot,
+  chipsView,
+  newChips,
+} from "./chips";
 
 /** Which card game a room plays. */
-export type GameKind = "joker" | "bura" | "poker" | "backgammon" | "mafia";
+export type GameKind = "joker" | "bura" | "poker" | "backgammon" | "mafia" | "chips";
 
 /** Room settings: the Joker options plus which game is played. */
 export interface RoomConfig extends GameConfig {
@@ -74,9 +91,17 @@ export interface RoomConfig extends GameConfig {
   bb?: number;
   /** Backgammon: match length in points. */
   matchTo?: number;
+  /** Chip Joker: stake (a multiple of 10), khishti commission in percent, number of pulkas. */
+  stake?: number;
+  commission?: number;
+  pulkas?: number;
 }
 
-type AnyGame = GameState | BuraState | PokerState | BgState | MafiaState;
+type AnyGame = GameState | BuraState | PokerState | BgState | MafiaState | ChipsState;
+
+function isChipsGame(g: AnyGame | null | undefined): g is ChipsState {
+  return (g as ChipsState | null)?.kind === "chips";
+}
 
 function isBuraGame(g: AnyGame | null | undefined): g is BuraState {
   return (g as BuraState | null)?.kind === "bura";
@@ -94,7 +119,7 @@ function isBgGame(g: AnyGame | null | undefined): g is BgState {
 }
 
 export function parseGame(v: unknown): GameKind | null {
-  return v === "bura" || v === "joker" || v === "poker" || v === "backgammon" || v === "mafia" ? v : null;
+  return v === "bura" || v === "joker" || v === "poker" || v === "backgammon" || v === "mafia" || v === "chips" ? v : null;
 }
 
 /** Seats at the table for each game. */
@@ -228,6 +253,7 @@ type ClientMsg =
   | { t: "poker"; action: PokerAction }
   | { t: "bg"; action: BgAction }
   | { t: "mafia"; action: MafiaAction }
+  | { t: "chips"; action: ChipsAction }
   | { t: "stand" }
   | { t: "end" }
   | { t: "chat"; text: string }
@@ -318,10 +344,11 @@ export class RoomCore {
       config: {
         ...DEFAULT_CONFIG,
         game,
-        pairs: game === "bura" ? true : game === "poker" || game === "backgammon" || game === "mafia" ? false : DEFAULT_CONFIG.pairs,
+        pairs: game === "bura" ? true : game === "poker" || game === "backgammon" || game === "mafia" || game === "chips" ? false : DEFAULT_CONFIG.pairs,
         ...(game === "poker" ? { seats: POKER_DEFAULT_SEATS, bb: DEFAULT_BIG_BLIND } : {}),
         ...(game === "backgammon" ? { matchTo: DEFAULT_MATCH_LENGTH } : {}),
         ...(game === "mafia" ? { seats: MAFIA_DEFAULT_SEATS } : {}),
+        ...(game === "chips" ? { stake: CHIPS_DEFAULT_STAKE, commission: CHIPS_DEFAULT_COMMISSION, pulkas: CHIPS_DEFAULT_PULKAS } : {}),
       },
       game: null,
       deadline: null,
@@ -557,8 +584,8 @@ export class RoomCore {
     for (const s of d.seats) if (s) s.afkKickAt = null;
     d.ratingChanges = null;
     d.matchId = null;
-    // Poker is played for play chips and Mafia for fun: neither is rated.
-    if (!this.host.rateGame || !d.game || isPokerGame(d.game) || isMafiaGame(d.game)) return;
+    // Poker and Chip Joker are played for play chips and Mafia for fun: none of them is rated.
+    if (!this.host.rateGame || !d.game || isPokerGame(d.game) || isMafiaGame(d.game) || isChipsGame(d.game)) return;
     const g = d.game;
     // Bura: every player gets their team's match points; the rounds are the summary.
     // Backgammon: the match score; the games of the match are the summary.
@@ -662,7 +689,7 @@ export class RoomCore {
         const khishti = KHISHTI_OPTIONS.includes(kh) ? kh : d.config.khishti;
         const game: GameKind = parseGame(msg.config.game) ?? d.config.game ?? "joker";
         // Bura is always played in pairs; poker, backgammon and mafia never.
-        const pairs = game === "bura" ? true : game === "poker" || game === "backgammon" || game === "mafia" ? false : typeof msg.config.pairs === "boolean" ? msg.config.pairs : d.config.pairs;
+        const pairs = game === "bura" ? true : game === "poker" || game === "backgammon" || game === "mafia" || game === "chips" ? false : typeof msg.config.pairs === "boolean" ? msg.config.pairs : d.config.pairs;
         if (game === "poker") {
           const want = Number(msg.config.seats ?? d.config.seats ?? POKER_DEFAULT_SEATS);
           const seats = want >= POKER_MIN_SEATS && want <= POKER_MAX_SEATS ? Math.floor(want) : d.config.seats ?? POKER_DEFAULT_SEATS;
@@ -680,6 +707,14 @@ export class RoomCore {
           const seats = want >= MAFIA_MIN_SEATS && want <= MAFIA_MAX_SEATS ? Math.floor(want) : d.config.seats ?? MAFIA_DEFAULT_SEATS;
           this.resizeSeats(seats);
           d.config = { mode, khishti, pairs, game, seats };
+        } else if (game === "chips") {
+          const pick = (v: unknown, options: number[], cur: number | undefined, def: number) =>
+            options.includes(Number(v)) ? Number(v) : cur !== undefined && options.includes(cur) ? cur : def;
+          const stake = pick(msg.config.stake, CHIPS_STAKES, d.config.stake, CHIPS_DEFAULT_STAKE);
+          const commission = pick(msg.config.commission, CHIPS_COMMISSIONS, d.config.commission, CHIPS_DEFAULT_COMMISSION);
+          const pulkas = pick(msg.config.pulkas, CHIPS_PULKA_OPTIONS, d.config.pulkas, CHIPS_DEFAULT_PULKAS);
+          this.resizeSeats(SEATS);
+          d.config = { mode, khishti, pairs, game, stake, commission, pulkas };
         } else {
           this.resizeSeats(SEATS);
           d.config = { mode, khishti, pairs, game };
@@ -752,6 +787,8 @@ export class RoomCore {
               ? newPoker({ seats: d.seats.length, bb: d.config.bb, seated: d.seats.map(Boolean) }, seed)
               : d.config.game === "backgammon"
                 ? newBackgammon({ matchTo: d.config.matchTo }, seed)
+              : d.config.game === "chips"
+                ? newChips({ stake: d.config.stake, commission: d.config.commission, pulkas: d.config.pulkas }, seed)
               : d.config.game === "mafia"
                 ? newMafia({ seats: d.seats.length, bots: d.seats.map((s) => !s || s.playerId === null) }, seed)
                 : newGame(d.config, seed);
@@ -796,7 +833,7 @@ export class RoomCore {
       case "play": {
         if (d.status !== "playing" || !d.game) throw new RuleError("No game in progress");
         if (seat === null) throw new RuleError("You are watching this game");
-        if (isBuraGame(d.game) || isPokerGame(d.game) || isBgGame(d.game) || isMafiaGame(d.game)) throw new RuleError("Unknown message");
+        if (isBuraGame(d.game) || isPokerGame(d.game) || isBgGame(d.game) || isMafiaGame(d.game) || isChipsGame(d.game)) throw new RuleError("Unknown message");
         this.comeBack(seat);
         const action: BotAction =
           msg.t === "trump"
@@ -832,6 +869,15 @@ export class RoomCore {
         this.comeBack(seat);
         d.game = applyBackgammon(d.game, seat, msg.action);
         if (d.game.phase === "matchOver") await this.finishGame();
+        break;
+      }
+      case "chips": {
+        if (d.status !== "playing" || !isChipsGame(d.game)) throw new RuleError("No game in progress");
+        if (seat === null) throw new RuleError("You are watching this game");
+        if (!msg.action || typeof msg.action !== "object" || msg.action.t === "next") throw new RuleError("Bad move");
+        this.comeBack(seat);
+        d.game = applyChips(d.game, seat, msg.action);
+        if (d.game.phase === "gameOver") await this.finishGame();
         break;
       }
       case "mafia": {
@@ -873,6 +919,17 @@ export class RoomCore {
       if (!bs || bs.playerId === null || bs.afkKickAt) return Date.now() + BOT_DELAY;
       return Date.now() + TURN_MS;
     }
+    if (isChipsGame(g)) {
+      const auto = chipsAutoDelay(g);
+      if (auto !== null) return Date.now() + (envDelay >= 0 ? envDelay : auto);
+      const actor = chipsActor(g);
+      if (actor === null) return null;
+      const extra = g.phase === "playing" && g.trick.length === 0 && g.lastTrick !== null ? JOKER_AFTER_TRICK_DELAY : 0;
+      if (chipsAutoLastCard(g)) return Date.now() + BOT_DELAY + extra;
+      const cs = d.seats[actor];
+      if (!cs || cs.playerId === null || cs.afkKickAt) return Date.now() + BOT_DELAY + extra;
+      return Date.now() + TURN_MS + extra;
+    }
     if (isBuraGame(g)) {
       const auto = buraAutoDelay(g);
       if (auto !== null) return Date.now() + (envDelay >= 0 ? envDelay : auto);
@@ -909,7 +966,8 @@ export class RoomCore {
   private async goAfk(i: number): Promise<void> {
     const seat = this.data!.seats[i]!;
     seat.afkKickAt = Date.now() + KICK_MS;
-    const penalty = isPokerGame(this.data!.game) ? undefined : await this.penalize(seat, AFK_PENALTY, "afk");
+    const unrated = isPokerGame(this.data!.game) || isChipsGame(this.data!.game);
+    const penalty = unrated ? undefined : await this.penalize(seat, AFK_PENALTY, "afk");
     this.notice({ kind: "afk", name: seat.name, penalty });
   }
 
@@ -933,7 +991,7 @@ export class RoomCore {
       this.notice({ kind: "kicked", name: seat.name });
       return;
     }
-    const penalty = await this.penalize(seat, KICK_PENALTY, "abandoned");
+    const penalty = isChipsGame(d.game) ? undefined : await this.penalize(seat, KICK_PENALTY, "abandoned");
     const gone = seat.playerId;
     d.seats[i] = { playerId: null, name: seat.name, avatarUrl: seat.avatarUrl, userId: null, rating: null, left: true };
     this.notice({ kind: "kicked", name: seat.name, penalty });
@@ -961,6 +1019,7 @@ export class RoomCore {
     if (isMafiaGame(g)) return `${g.day}:${g.phase}:${g.speaker}:${g.endsAt}`;
     if (isPokerGame(g)) return `${g.handNo}:${g.phase}:${g.street}:${g.turn}:${g.step}`;
     if (isBgGame(g)) return `${g.gameNo}:${g.phase}:${g.turn}:${g.step}`;
+    if (isChipsGame(g)) return `${g.dealsPlayed}:${g.phase}:${g.turn}:${g.trick.length}:${g.hands[g.turn]?.length ?? 0}:${g.declare ? 1 : 0}`;
     return `${g.dealsPlayed}:${g.phase}:${g.turn}:${g.trick.length}:${g.hands[g.turn]?.length ?? 0}`;
   }
 
@@ -1009,6 +1068,10 @@ export class RoomCore {
       }
       if (isBgGame(g)) {
         await this.bgTimer(g, now);
+        return;
+      }
+      if (isChipsGame(g)) {
+        await this.chipsTimer(g, now);
         return;
       }
       if (isMafiaGame(g)) {
@@ -1123,6 +1186,49 @@ export class RoomCore {
     await this.afterChange();
   }
 
+  private async chipsTimer(g: ChipsState, now: number): Promise<void> {
+    const d = this.data!;
+    if (chipsAutoDelay(g) !== null) {
+      // Deal result shown long enough: deal the next one (or the final).
+      try {
+        d.game = applyChips(g, -1, { t: "next" });
+      } catch (e) {
+        console.error("chips next deal failed", e);
+      }
+      d.deadline = null;
+      await this.afterChange();
+      return;
+    }
+    const seat = chipsActor(g);
+    if (seat === null) {
+      d.deadline = null;
+      await this.afterChange();
+      return;
+    }
+    const last = chipsAutoLastCard(g);
+    const s = d.seats[seat];
+    if (!last && s && s.playerId !== null && !s.afkKickAt) {
+      if (d.turnStage !== "warn") {
+        d.turnStage = "warn";
+        d.deadline = now + WARN_MS;
+        this.notice({ kind: "warn", name: s.name });
+        await this.save();
+        await this.host.setTimer(this.nextWake());
+        this.broadcast();
+        return;
+      }
+      await this.goAfk(seat);
+    }
+    try {
+      d.game = applyChips(g, seat, last ? { t: "play", cardId: last.id } : chipsBot(g, seat));
+    } catch (e) {
+      console.error("chips auto play failed", e);
+    }
+    if (isChipsGame(d.game) && d.game.phase === "gameOver") await this.finishGame();
+    d.deadline = null;
+    await this.afterChange();
+  }
+
   private async bgTimer(g: BgState, now: number): Promise<void> {
     const d = this.data!;
     if (bgAutoDelay(g) !== null) {
@@ -1225,6 +1331,8 @@ export class RoomCore {
       ledger: d.ledger ?? [],
       game: isMafiaGame(g)
         ? mafiaView(g, you)
+        : isChipsGame(g)
+        ? chipsView(g, you)
         : isBuraGame(g)
         ? buraView(g, you)
         : isPokerGame(g)
